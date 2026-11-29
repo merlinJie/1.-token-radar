@@ -343,7 +343,7 @@
       `<div class="kcard ${cls}"><div class="khead"><span>${h}</span><span class="kpill ${pCls}">${pill}</span></div><div class="kmain"><span class="kval">${v}</span><span class="kvs">${vs}</span></div><div class="kfoot">${ft}</div></div>`;
     const typ = ((Math.exp(loo.mdaleOurs) - 1) * 100).toFixed(0);
     looEl.innerHTML =
-      card('em', 'LOO Out-of-Sample MdALE', `−${loo.mdaleReductionPct.toFixed(1)}% vs HOUSE`, '', loo.mdaleOurs.toFixed(3), `vs House <span class="mono">${loo.mdaleHouse.toFixed(3)}</span>`, `Typical mult err ±${typ}% · Stage 2 Peer+Size <span class="mono">${loo.mdaleStage2.toFixed(3)}</span> (−${loo.stage2ReductionPct.toFixed(1)}%)`) +
+      card('em', 'LOO Out-of-Sample MdALE', `−${loo.mdaleReductionPct.toFixed(1)}% vs HOUSE`, '', loo.mdaleOurs.toFixed(3), `vs House <span class="mono">${loo.mdaleHouse.toFixed(3)}</span>`, `Stage 2 Peer+Size <span class="mono">${loo.mdaleStage2.toFixed(3)}</span> (−${loo.stage2ReductionPct.toFixed(1)}%) · err ±${typ}%`) +
       card('', 'vs House Pairwise Win Rate', `SIGN p=${loo.signTestP.toFixed(3)}`, 'cy', `${(loo.winRate * 100).toFixed(1)}%`, `<span class="mono">${loo.winCount}/${loo.sampleSize}</span> live folds`, `OLS <span class="mono">β=${cal.beta.toFixed(3)}</span> ($100M anchor) · Spearman <span class="mono">ρ=${loo.spearmanOurs.toFixed(3)}</span>`) +
       card('em', '2× Valuation Band Hit Rate', `+${((loo.hit2xRateOurs - loo.hit2xRateHouse) * 100).toFixed(1)} pp`, '', `${(loo.hit2xRateOurs * 100).toFixed(1)}%`, `<span class="mono">${loo.hit2xCountOurs}/${loo.sampleSize}</span> within [0.5×, 2.0×]`, `Beats House 0.25× baseline (<span class="mono">${(loo.hit2xRateHouse * 100).toFixed(1)}%</span>, ${loo.hit2xCountHouse}/${loo.sampleSize}) out-of-sample`) +
       card('am', 'Hardcoded Rules', '100% LIVE RUNTIME', 'am', '0', 'derived from snapshot in browser', `Global prior <span class="mono">${cal.globalMultiple.toFixed(3)}×</span> · k1=k2=5 · 4 Super-Buckets · n=${loo.sampleSize}`);
@@ -410,20 +410,20 @@
       `<section class="bar"><div class="brow2"><div class="sgrp">` +
       [['all', `All (${rows.length})`], ['watchlist', `Watchlist (${snap.watchlist.length})`], ['early', `Early (${rows.length - snap.watchlist.length})`], ['momentum', '+7d α']]
         .map(([k, l]) => `<button type="button" class="sbtn ${st.seg === k ? 'on' : ''}" data-seg="${k}">${l}</button>`).join('') +
-      `</div><input id="f-search" class="cinp" type="search" placeholder="Search protocol, slug, category, chain..." value="${esc(st.q)}">` +
-      sel('f-bucket', [['all', 'All Buckets (4)'], ...BUCKETS.map((b) => [b, `${b} (${cal.buckets[b].shrunkMultiple.toFixed(2)}×)`])], st.bucket) +
-      sel('f-cat', [['all', `All Categories (${catOpts.length})`], ...catOpts.map((c) => [c, `${c} (${catCnt[c]})`])], st.cat) +
-      sel('f-chain', [['all', `All Chains (${chOpts.length})`], ...chOpts.slice(0, 30).map((c) => [c, `${c} (${chCnt[c]})`])], st.chain) +
-      sel('f-tvl', [[0, 'Any TVL'], [15e6, 'TVL ≥ $15M'], [30e6, 'TVL ≥ $30M'], [50e6, 'TVL ≥ $50M'], [1e8, 'TVL ≥ $100M'], [5e8, 'TVL ≥ $500M']], st.minTvl) +
-      sel('f-age', [['all', 'Any Age'], ['lt180', '<180d New'], ['180_540', '180–540d Prime'], ['gt540', '>540d Mature']], st.age) +
-      sel('f-sort', [['implied_desc', 'Sort: Implied ↓'], ['tvl_desc', 'Sort: TVL ↓'], ['mult_desc', 'Sort: Mult ↓'], ['alpha_desc', 'Sort: 7d α ↓'], ['age_desc', 'Sort: Age ↓']], st.sort) +
+      `</div><input id="f-search" class="cinp" type="search" placeholder="Search protocol, slug, cat..." value="${esc(st.q)}">` +
+      sel('f-bucket', [['all', 'Buckets (4)'], ...BUCKETS.map((b) => [b, `${b} (${cal.buckets[b].shrunkMultiple.toFixed(2)}×)`])], st.bucket) +
+      sel('f-cat', [['all', `Categories (${catOpts.length})`], ...catOpts.map((c) => [c, `${c} (${catCnt[c]})`])], st.cat) +
+      sel('f-chain', [['all', `Chains (${chOpts.length})`], ...chOpts.slice(0, 30).map((c) => [c, `${c} (${chCnt[c]})`])], st.chain) +
+      sel('f-tvl', [[0, 'Any TVL'], [15e6, '≥$15M'], [30e6, '≥$30M'], [50e6, '≥$50M'], [1e8, '≥$100M'], [5e8, '≥$500M']], st.minTvl) +
+      sel('f-age', [['all', 'Any Age'], ['lt180', '<180d'], ['180_540', '180–540d'], ['gt540', '>540d']], st.age) +
+      sel('f-sort', [['implied_desc', 'Implied ↓'], ['tvl_desc', 'TVL ↓'], ['mult_desc', 'Mult ↓'], ['alpha_desc', '7d α ↓'], ['age_desc', 'Age ↓']], st.sort) +
       (chips.length ? '<button type="button" id="f-reset" class="rbtn">Reset</button>' : '') +
       `</div><div class="bmeta"><div class="chips"><span>Showing <strong class="mono">${list.length}</strong> of <span class="mono">${rows.length}</span> strict pre-token (${wlShown} Watchlist)</span>` +
       chips.map((c) => `<span class="chip">${esc(c)}</span>`).join('') +
       `</div><div class="mono">Implied Sum: <strong>${fmtUsd(sumImp)}</strong> · TVL Sum: <strong>${fmtUsd(sumTvl)}</strong></div></div></section>` +
       `<div class="twrap"><table class="tbl"><thead><tr>${th('crk', 'implied_desc', 'Rank')}` +
       `<th class="cpr">Protocol (Strict Pre-Token)</th><th class="cca">Category &amp; Shrunk Prior</th>` +
-      `${th('ctv r', 'tvl_desc', 'TVL')}${th('cch r', 'alpha_desc', '7d Chg / Rel α')}${th('cag r', 'age_desc', 'Age')}${th('cmu r', 'mult_desc', 'Net Mult')}${th('cim r', 'implied_desc', 'Implied Value')}` +
+      `${th('ctv r', 'tvl_desc', 'TVL')}${th('cch r', 'alpha_desc', '7d Chg / Rel Alpha')}${th('cag r', 'age_desc', 'Age')}${th('cmu r', 'mult_desc', 'Net Mult')}${th('cim r', 'implied_desc', 'Implied Value')}` +
       `<th class="cac r">Waterfall</th></tr></thead><tbody>${body}</tbody></table></div>`;
 
     mainEl.querySelectorAll('[data-seg]').forEach((b) => b.addEventListener('click', () => { st.seg = b.getAttribute('data-seg'); renderRadarView(); }));
@@ -462,7 +462,7 @@
 
   function buildForestPlotSvg() {
     const feat = ['Canonical Bridge', 'Basis Trading', 'Bridge', 'Dexs', 'RWA', 'Risk Curators', 'Onchain Capital Allocator', 'Collateral Markets', 'Yield', 'CDP', 'Lending', 'Restaking', 'Liquid Staking'].filter((c) => cal.categories[c]);
-    const W = 620, rH = 22, top = 28, pL = 158, pR = 56, H = top + feat.length * rH + 28, lo = Math.log(0.02), hi = Math.log(2.0);
+    const W = 620, rH = 22, top = 28, pL = 176, pR = 54, H = top + feat.length * rH + 28, lo = Math.log(0.02), hi = Math.log(2.0);
     const xOf = (m) => pL + ((Math.log(Math.max(0.02, Math.min(2.0, m))) - lo) / (hi - lo)) * (W - pL - pR);
     const hx = xOf(HOUSE_M).toFixed(1);
     let s = `<svg class="svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Category shrinkage forest plot">`;

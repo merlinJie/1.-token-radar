@@ -181,7 +181,7 @@ function main(): void {
   copyDirectoryDeterministic(dashboardSrc, join(outputDir, 'dashboard'));
   copyDirectoryDeterministic(screenshotsSrc, join(outputDir, 'screenshots'));
 
-  let dossierBytes: string;
+  let dossierBytes: Uint8Array;
   try {
     dossierBytes = buildDossier(outputDir, DOSSIER_CAPS);
   } catch (err) {
