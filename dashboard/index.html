@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Radar — Empirical Bayes Pre-Token Launch Valuation Terminal</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip-link" href="#app-main">Skip to radar terminal</a>
+<div id="app" class="terminal-shell">
+  <header class="topbar" id="topbar"></header>
+  <section class="loo-strip" id="loo-strip" aria-label="Out-of-sample Leave-One-Out validation metrics"></section>
+  <main id="app-main" tabindex="-1"></main>
+</div>
+<aside id="detail-backdrop" class="drawer-backdrop" hidden>
+  <div id="detail-drawer" class="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title"></div>
+</aside>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
