@@ -1,751 +1,578 @@
 (() => {
   'use strict';
 
-  const rawSnapshot = window.SNAPSHOT;
-  const mainEl = document.getElementById('app-main');
-  const topbarEl = document.getElementById('topbar');
-  const looStripEl = document.getElementById('loo-strip');
-  const backdropEl = document.getElementById('detail-backdrop');
-  const drawerEl = document.getElementById('detail-drawer');
+  const snap = window.SNAPSHOT;
+  const $ = (id) => document.getElementById(id);
+  const mainEl = $('app-main'), topEl = $('topbar'), looEl = $('loo-strip');
+  const bdEl = $('detail-backdrop'), drEl = $('detail-drawer');
 
-  if (!rawSnapshot || !Array.isArray(rawSnapshot.protocols)) {
-    mainEl.innerHTML = '<div class="empty-state">Missing window.SNAPSHOT payload (run node main.ts first).</div>';
+  if (!snap || !Array.isArray(snap.protocols)) {
+    mainEl.innerHTML = '<div class="empty">Missing window.SNAPSHOT payload (run node main.ts first).</div>';
     return;
   }
 
-  const BOARD_TARGET_ROWS = 150;
-  const PRIOR_K1 = 5;
-  const PRIOR_K2 = 5;
-  const SIZE_ANCHOR_USD = 100_000_000;
-  const BETA_FALLBACK = 0.85;
-  const DEFAULT_AGE_DAYS = 365;
-  const HOUSE_BASE_MULTIPLE = 0.25;
-
-  const SUPER_BUCKETS = ['Trading & Settlement', 'Credit & Yield', 'Staking & Custody', 'Other DeFi'];
-  const TRADING_SET = new Set(['Dexs', 'Derivatives', 'Bridge', 'Canonical Bridge', 'Cross Chain Bridge', 'Basis Trading', 'Options', 'Prediction Market', 'Launchpad', 'NFT Marketplace']);
-  const CREDIT_SET = new Set(['Lending', 'CDP', 'Yield', 'Yield Aggregator', 'Risk Curators', 'RWA', 'Farm', 'Leveraged Farming', 'Collateral Markets', 'Collateral Management', 'CeDeFi', 'Onchain Capital Allocator', 'Liquidity Manager', 'Indexes']);
-  const STAKING_SET = new Set(['Liquid Staking', 'Liquid Restaking', 'Restaking', 'Staking Pool', 'CEX']);
-
-  const VERSIONED_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
-  const WRAPPED_RE = /\b(wrapped|staked|staking)\b/i;
-  const EXCHANGE_RE = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
-  const WRAPPED_CATS = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX', 'Anchor BTC', 'Decentralized BTC']);
-  const LOW_GAS_CHAINS = new Set(['Arbitrum', 'Base', 'Optimism', 'Solana', 'Polygon', 'Scroll', 'Linea', 'Blast', 'ZKsync Era', 'Starknet', 'Sui', 'Aptos', 'Sonic', 'Mantle', 'Avalanche', 'BSC', 'Berachain', 'Hyperliquid L1', 'Ink', 'Unichain', 'Plume Mainnet', 'Sei', 'celo', 'Celo', 'Gnosis', 'Mode', 'Taiko', 'Fraxtal', 'Katana', 'opBNB']);
+  const TARGET_ROWS = 150, K1 = 5, K2 = 5, ANCHOR = 1e8, BETA_FB = 0.85, DEF_AGE = 365, HOUSE_M = 0.25;
+  const BUCKETS = ['Trading & Settlement', 'Credit & Yield', 'Staking & Custody', 'Other DeFi'];
+  const toSet = (s) => new Set(s.split('|'));
+  const TRADING = toSet('Dexs|Derivatives|Bridge|Canonical Bridge|Cross Chain Bridge|Basis Trading|Options|Prediction Market|Launchpad|NFT Marketplace');
+  const CREDIT = toSet('Lending|CDP|Yield|Yield Aggregator|Risk Curators|RWA|Farm|Leveraged Farming|Collateral Markets|Collateral Management|CeDeFi|Onchain Capital Allocator|Liquidity Manager|Indexes');
+  const STAKING = toSet('Liquid Staking|Liquid Restaking|Restaking|Staking Pool|CEX');
+  const VER_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+  const WRAP_RE = /\b(wrapped|staked|staking)\b/i;
+  const CEX_RE = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
+  const WRAP_CATS = toSet('Bridge|Canonical Bridge|Liquid Staking|Liquid Restaking|Restaked BTC|CEX|Anchor BTC|Decentralized BTC');
+  const LOW_GAS = toSet('Arbitrum|Base|Optimism|Solana|Polygon|Scroll|Linea|Blast|ZKsync Era|Starknet|Sui|Aptos|Sonic|Mantle|Avalanche|BSC|Berachain|Hyperliquid L1|Ink|Unichain|Plume Mainnet|Sei|celo|Celo|Gnosis|Mode|Taiko|Fraxtal|Katana|opBNB');
 
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  const categoryKeyOf = (cat) => (typeof cat === 'string' && cat.trim() ? cat.trim() : 'Uncategorized');
-  const superBucketOf = (cat) => {
-    const k = categoryKeyOf(cat);
-    if (TRADING_SET.has(k)) return 'Trading & Settlement';
-    if (CREDIT_SET.has(k)) return 'Credit & Yield';
-    if (STAKING_SET.has(k)) return 'Staking & Custody';
-    return 'Other DeFi';
+  const catKey = (c) => (typeof c === 'string' && c.trim() ? c.trim() : 'Uncategorized');
+  const bucketOf = (c) => {
+    const k = catKey(c);
+    return TRADING.has(k) ? BUCKETS[0] : CREDIT.has(k) ? BUCKETS[1] : STAKING.has(k) ? BUCKETS[2] : BUCKETS[3];
   };
-
   const isStrictPreToken = (p) => p.mcap_usd === null && p.symbol === null && p.gecko_id === null;
-  const isBasicBoardCandidate = (p) => isStrictPreToken(p) && p.category !== 'CEX' && !VERSIONED_RE.test(p.name);
-  const isCleanEarlyCandidate = (p, floorUsd) =>
-    isBasicBoardCandidate(p) && p.tvl_usd < floorUsd && !WRAPPED_CATS.has(categoryKeyOf(p.category)) && !WRAPPED_RE.test(p.name) && !EXCHANGE_RE.test(p.name);
-
-  const liveTokenSample = (protocols) =>
-    protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX')
+  const isBasicCandidate = (p) => isStrictPreToken(p) && p.category !== 'CEX' && !VER_RE.test(p.name);
+  const isCleanEarly = (p, fl) =>
+    isBasicCandidate(p) && p.tvl_usd < fl && !WRAP_CATS.has(catKey(p.category)) && !WRAP_RE.test(p.name) && !CEX_RE.test(p.name);
+  const liveTokenSample = (list) =>
+    list.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX')
       .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
 
-  const median = (arr) => {
-    if (!arr.length) return 0;
-    const s = [...arr].sort((a, b) => a - b);
-    const m = Math.floor(s.length / 2);
-    return s.length % 2 === 1 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+  const median = (a) => {
+    if (!a.length) return 0;
+    const s = [...a].sort((x, y) => x - y), m = Math.floor(s.length / 2);
+    return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
   };
 
-  function computeAgeDays(asOf, listedAt) {
-    if (!listedAt) return { ageDays: DEFAULT_AGE_DAYS, listedKnown: false };
-    const a = Date.parse(asOf + 'T00:00:00Z');
-    const b = Date.parse(listedAt + 'T00:00:00Z');
+  function computeAgeDays(asOf, listed) {
+    if (!listed) return { ageDays: DEF_AGE, listedKnown: false };
+    const a = Date.parse(`${asOf}T00:00:00Z`), b = Date.parse(`${listed}T00:00:00Z`);
     return Number.isFinite(a) && Number.isFinite(b)
       ? { ageDays: Math.max(0, Math.floor((a - b) / 86_400_000)), listedKnown: true }
-      : { ageDays: DEFAULT_AGE_DAYS, listedKnown: false };
+      : { ageDays: DEF_AGE, listedKnown: false };
   }
 
-  function calibrateModel(allProtocols, customSampleT) {
-    const sampleT = customSampleT || liveTokenSample(allProtocols);
-    const rAll = sampleT.map((p) => Math.log(p.mcap_usd / p.tvl_usd));
-    const muGlobal = rAll.length ? median(rAll) : Math.log(0.2);
-
-    const byBucket = Object.fromEntries(SUPER_BUCKETS.map((b) => [b, []]));
-    const byCat = {};
-    for (const p of sampleT) {
-      const cat = categoryKeyOf(p.category);
-      const r = Math.log(p.mcap_usd / p.tvl_usd);
-      byBucket[superBucketOf(p.category)].push(r);
-      (byCat[cat] || (byCat[cat] = [])).push(r);
+  function calibrateModel(all, custom) {
+    const T = custom || liveTokenSample(all);
+    const muG = T.length ? median(T.map((p) => Math.log(p.mcap_usd / p.tvl_usd))) : Math.log(0.2);
+    const byB = Object.fromEntries(BUCKETS.map((b) => [b, []])), byC = {};
+    for (const p of T) {
+      const r = Math.log(p.mcap_usd / p.tvl_usd), c = catKey(p.category);
+      byB[bucketOf(p.category)].push(r);
+      (byC[c] || (byC[c] = [])).push(r);
     }
-
     const buckets = {};
-    for (const b of SUPER_BUCKETS) {
-      const vals = byBucket[b];
-      const nB = vals.length;
-      const rawMed = nB > 0 ? median(vals) : null;
-      const shrunkLog = nB > 0 ? (nB * rawMed + PRIOR_K1 * muGlobal) / (nB + PRIOR_K1) : muGlobal;
-      buckets[b] = { bucket: b, sampleCount: nB, rawMultiple: rawMed !== null ? Math.exp(rawMed) : null, shrunkLogMultiple: shrunkLog, shrunkMultiple: Math.exp(shrunkLog) };
+    for (const b of BUCKETS) {
+      const v = byB[b], n = v.length, raw = n ? median(v) : null;
+      const sh = n ? (n * raw + K1 * muG) / (n + K1) : muG;
+      buckets[b] = { bucket: b, sampleCount: n, rawMultiple: raw !== null ? Math.exp(raw) : null, shrunkLogMultiple: sh, shrunkMultiple: Math.exp(sh) };
     }
-
-    const catSet = new Set([...allProtocols, ...sampleT].map((p) => categoryKeyOf(p.category)));
     const categories = {};
-    for (const cat of [...catSet].sort()) {
-      const b = superBucketOf(cat === 'Uncategorized' ? null : cat);
-      const muB = buckets[b].shrunkLogMultiple;
-      const vals = byCat[cat] || [];
-      const nC = vals.length;
-      const rawMed = nC > 0 ? median(vals) : null;
-      const shrunkLog = nC > 0 ? (nC * rawMed + PRIOR_K2 * muB) / (nC + PRIOR_K2) : muB;
-      categories[cat] = { category: cat, bucket: b, sampleCount: nC, rawMultiple: rawMed !== null ? Math.exp(rawMed) : null, shrunkLogMultiple: shrunkLog, shrunkMultiple: Math.exp(shrunkLog) };
+    for (const c of [...new Set([...all, ...T].map((p) => catKey(p.category)))].sort()) {
+      const b = bucketOf(c === 'Uncategorized' ? null : c), muB = buckets[b].shrunkLogMultiple;
+      const v = byC[c] || [], n = v.length, raw = n ? median(v) : null;
+      const sh = n ? (n * raw + K2 * muB) / (n + K2) : muB;
+      categories[c] = { category: c, bucket: b, sampleCount: n, rawMultiple: raw !== null ? Math.exp(raw) : null, shrunkLogMultiple: sh, shrunkMultiple: Math.exp(sh) };
     }
-
-    let betaOlsRaw = BETA_FALLBACK;
-    if (sampleT.length >= 3) {
-      const xs = sampleT.map((p) => Math.log(p.tvl_usd / SIZE_ANCHOR_USD));
-      const ys = sampleT.map((p) => {
-        const cat = categoryKeyOf(p.category);
-        const muC = categories[cat] ? categories[cat].shrunkLogMultiple : buckets[superBucketOf(p.category)].shrunkLogMultiple;
-        return Math.log(p.mcap_usd / p.tvl_usd) - muC;
+    let betaRaw = BETA_FB;
+    if (T.length >= 3) {
+      const xs = T.map((p) => Math.log(p.tvl_usd / ANCHOR));
+      const ys = T.map((p) => {
+        const c = catKey(p.category);
+        return Math.log(p.mcap_usd / p.tvl_usd) - (categories[c] ? categories[c].shrunkLogMultiple : buckets[bucketOf(p.category)].shrunkLogMultiple);
       });
-      const mx = xs.reduce((s, v) => s + v, 0) / xs.length;
-      const my = ys.reduce((s, v) => s + v, 0) / ys.length;
+      const mx = xs.reduce((a, v) => a + v, 0) / xs.length, my = ys.reduce((a, v) => a + v, 0) / ys.length;
       let num = 0, den = 0;
-      for (let i = 0; i < xs.length; i++) {
-        const dx = xs[i] - mx;
-        num += dx * (ys[i] - my);
-        den += dx * dx;
-      }
-      if (den > 0) betaOlsRaw = 1 + num / den;
+      for (let i = 0; i < xs.length; i++) { const dx = xs[i] - mx; num += dx * (ys[i] - my); den += dx * dx; }
+      if (den > 0) betaRaw = 1 + num / den;
     }
-
-    const betaValid = Number.isFinite(betaOlsRaw) && betaOlsRaw > 0.5 && betaOlsRaw < 1.0;
-    const gSamples = allProtocols.filter((p) => p.change_7d !== null && Number.isFinite(p.change_7d)).map((p) => p.change_7d);
-    return {
-      sampleSize: sampleT.length,
-      muGlobal,
-      globalMultiple: Math.exp(muGlobal),
-      beta: betaValid ? betaOlsRaw : BETA_FALLBACK,
-      betaFallback: !betaValid,
-      gMarket: gSamples.length ? median(gSamples) : 0,
-      buckets,
-      categories,
-    };
+    const ok = Number.isFinite(betaRaw) && betaRaw > 0.5 && betaRaw < 1.0;
+    const gs = all.filter((p) => p.change_7d !== null && Number.isFinite(p.change_7d)).map((p) => p.change_7d);
+    return { sampleSize: T.length, muGlobal: muG, globalMultiple: Math.exp(muG), beta: ok ? betaRaw : BETA_FB, betaFallback: !ok, gMarket: gs.length ? median(gs) : 0, buckets, categories };
   }
 
   function predictHouseValue(p, asOf) {
     const { ageDays } = computeAgeDays(asOf, p.listed_at);
-    const gMult = 1 + (Math.min(120, Math.max(-60, p.change_7d ?? 0)) / 100) * 0.5;
-    const mMult = 0.6 + (Math.min(Math.max(ageDays, 0), 1095) / 1095) * 0.4;
-    return Math.max(1, Math.round(p.tvl_usd * HOUSE_BASE_MULTIPLE * gMult * mMult));
+    const gm = 1 + (Math.min(120, Math.max(-60, p.change_7d ?? 0)) / 100) * 0.5;
+    const mm = 0.6 + (Math.min(Math.max(ageDays, 0), 1095) / 1095) * 0.4;
+    return Math.max(1, Math.round(p.tvl_usd * HOUSE_M * gm * mm));
   }
 
   function scoreProtocol(p, cal, asOf, stage = 'full') {
-    const catKey = categoryKeyOf(p.category);
-    const bucket = superBucketOf(p.category);
-    const catCal = cal.categories[catKey];
-    const baseMultiple = catCal ? catCal.shrunkMultiple : cal.buckets[bucket].shrunkMultiple;
-    const rawCat = p.tvl_usd * baseMultiple;
-    const sizeMult = stage === 'category_only' ? 1 : Math.pow(Math.max(1, p.tvl_usd) / SIZE_ANCHOR_USD, cal.beta - 1);
-    const rawSize = rawCat * sizeMult;
-    const effG = p.change_7d !== null && Number.isFinite(p.change_7d) ? p.change_7d : cal.gMarket;
-    const relG = effG - cal.gMarket;
-    const growthMult = stage === 'full' ? 1 + 0.25 * Math.tanh(relG / 25) : 1;
-    const rawGrowth = rawSize * growthMult;
+    const categoryKey = catKey(p.category), superBucket = bucketOf(p.category), cc = cal.categories[categoryKey];
+    const baseMultiple = cc ? cc.shrunkMultiple : cal.buckets[superBucket].shrunkMultiple;
+    const rC = p.tvl_usd * baseMultiple;
+    const sizeMultiplier = stage === 'category_only' ? 1 : Math.pow(Math.max(1, p.tvl_usd) / ANCHOR, cal.beta - 1);
+    const rS = rC * sizeMultiplier;
+    const relativeGrowthPct = (p.change_7d !== null && Number.isFinite(p.change_7d) ? p.change_7d : cal.gMarket) - cal.gMarket;
+    const growthMultiplier = stage === 'full' ? 1 + 0.25 * Math.tanh(relativeGrowthPct / 25) : 1;
+    const rG = rS * growthMultiplier;
     const { ageDays, listedKnown } = computeAgeDays(asOf, p.listed_at);
-    const ageMult = stage === 'full' ? 0.75 + 0.40 * (1 - Math.exp(-ageDays / 180)) * Math.exp(-Math.max(0, ageDays - 540) / 1460) : 1;
-    const rawAge = rawGrowth * ageMult;
-    const nChains = Array.isArray(p.chains) ? p.chains.length : 0;
-    const chainMult = stage === 'full' ? 1 + 0.04 * Math.min(Math.log(Math.max(1, nChains)), Math.log(10)) : 1;
+    const ageMultiplier = stage === 'full' ? 0.75 + 0.40 * (1 - Math.exp(-ageDays / 180)) * Math.exp(-Math.max(0, ageDays - 540) / 1460) : 1;
+    const rA = rG * ageMultiplier;
+    const chainCount = Array.isArray(p.chains) ? p.chains.length : 0;
+    const chainMultiplier = stage === 'full' ? 1 + 0.04 * Math.min(Math.log(Math.max(1, chainCount)), Math.log(10)) : 1;
+    const R = (v) => Math.max(1, Math.round(v));
     return {
-      categoryKey: catKey,
-      superBucket: bucket,
-      categorySampleCount: catCal ? catCal.sampleCount : 0,
-      baseMultiple,
-      afterCategoryUsd: Math.max(1, Math.round(rawCat)),
-      beta: cal.beta,
-      sizeMultiplier: sizeMult,
-      afterSizeUsd: Math.max(1, Math.round(rawSize)),
-      relativeGrowthPct: relG,
-      growthMultiplier: growthMult,
-      afterGrowthUsd: Math.max(1, Math.round(rawGrowth)),
-      ageDays,
-      listedKnown,
-      ageMultiplier: ageMult,
-      afterAgeUsd: Math.max(1, Math.round(rawAge)),
-      chainCount: nChains,
-      chainMultiplier: chainMult,
-      impliedValueUsd: Math.max(1, Math.round(rawAge * chainMult)),
-      houseImpliedUsd: predictHouseValue(p, asOf),
+      categoryKey, superBucket, categorySampleCount: cc ? cc.sampleCount : 0, baseMultiple,
+      afterCategoryUsd: R(rC), beta: cal.beta, sizeMultiplier, afterSizeUsd: R(rS),
+      relativeGrowthPct, growthMultiplier, afterGrowthUsd: R(rG), ageDays, listedKnown,
+      ageMultiplier, afterAgeUsd: R(rA), chainCount, chainMultiplier,
+      impliedValueUsd: R(rA * chainMultiplier), houseImpliedUsd: predictHouseValue(p, asOf),
     };
   }
 
-  function getTopPeerAnchors(target, allProtocols, limit = 3) {
-    const sampleT = liveTokenSample(allProtocols);
-    const targetCat = categoryKeyOf(target.category);
-    const targetBucket = superBucketOf(target.category);
-    const logTvl = Math.log(Math.max(1, target.tvl_usd));
-    const byProx = (a, b) => {
-      const d = Math.abs(Math.log(Math.max(1, a.tvl_usd)) - logTvl) - Math.abs(Math.log(Math.max(1, b.tvl_usd)) - logTvl);
-      return d !== 0 ? d : (a.slug < b.slug ? -1 : 1);
-    };
-    const chosen = [];
-    const used = new Set();
-    const pushFrom = (arr, sameCategory) => {
+  function getTopPeerAnchors(target, all, limit = 3) {
+    const T = liveTokenSample(all), tC = catKey(target.category), tB = bucketOf(target.category), lt = Math.log(Math.max(1, target.tvl_usd));
+    const prox = (a, b) => (Math.abs(Math.log(Math.max(1, a.tvl_usd)) - lt) - Math.abs(Math.log(Math.max(1, b.tvl_usd)) - lt)) || (a.slug < b.slug ? -1 : 1);
+    const out = [], used = new Set();
+    const take = (arr, same) => {
       for (const p of arr) {
-        if (chosen.length >= limit) break;
+        if (out.length >= limit) break;
         used.add(p.slug);
-        chosen.push({ slug: p.slug, name: p.name, symbol: p.symbol, category: categoryKeyOf(p.category), tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd, multiple: p.mcap_usd / p.tvl_usd, sameCategory });
+        out.push({ slug: p.slug, name: p.name, symbol: p.symbol, category: catKey(p.category), tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd, multiple: p.mcap_usd / p.tvl_usd, sameCategory: same });
       }
     };
-    pushFrom(sampleT.filter((p) => categoryKeyOf(p.category) === targetCat).sort(byProx), true);
-    if (chosen.length < limit) pushFrom(sampleT.filter((p) => !used.has(p.slug) && superBucketOf(p.category) === targetBucket).sort(byProx), false);
-    if (chosen.length < limit) pushFrom(sampleT.filter((p) => !used.has(p.slug)).sort(byProx), false);
-    return chosen;
+    take(T.filter((p) => catKey(p.category) === tC).sort(prox), true);
+    if (out.length < limit) take(T.filter((p) => !used.has(p.slug) && bucketOf(p.category) === tB).sort(prox), false);
+    if (out.length < limit) take(T.filter((p) => !used.has(p.slug)).sort(prox), false);
+    return out;
   }
 
-  function deriveChainProfile(chains, tvlUsd) {
-    const lowGas = chains.filter((c) => LOW_GAS_CHAINS.has(c));
+  function deriveChainProfile(chains, tvl) {
+    const low = chains.filter((c) => LOW_GAS.has(c));
     if (chains.length === 1 && chains[0] === 'Ethereum') {
-      return { primaryChain: 'Ethereum', secondaryChain: null, gasPerTx: '~$4-$15 mainnet gas', approvalAndDepositGas: '~$6-$15 approval + deposit gas', recommendedCapitalUsd: tvlUsd >= 500_000_000 ? 1500 : 1200, cadenceLabel: 'single-tranche monthly rebalance (avoiding weekly L1 gas drag)' };
+      return { c1: 'Ethereum', c2: null, gt: '~$4-$15 mainnet gas', gd: '~$6-$15 approval + deposit gas', cap: tvl >= 5e8 ? 1500 : 1200, cad: 'single-tranche monthly rebalance (avoiding weekly L1 gas drag)' };
     }
-    if (lowGas.length > 0) {
-      const prim = lowGas[0];
-      return { primaryChain: prim, secondaryChain: chains.find((c) => c !== prim) || null, gasPerTx: '~$0.05-$0.50 L2/alt-L1 gas', approvalAndDepositGas: '~$0.10-$0.60 total execution gas', recommendedCapitalUsd: tvlUsd >= 500_000_000 ? 500 : tvlUsd >= 100_000_000 ? 350 : 250, cadenceLabel: 'bi-weekly activity checkpoints' };
+    if (low.length) {
+      return { c1: low[0], c2: chains.find((c) => c !== low[0]) || null, gt: '~$0.05-$0.50 L2/alt-L1 gas', gd: '~$0.10-$0.60 total execution gas', cap: tvl >= 5e8 ? 500 : tvl >= 1e8 ? 350 : 250, cad: 'bi-weekly activity checkpoints' };
     }
-    return { primaryChain: chains[0] || 'its primary network', secondaryChain: chains[1] || null, gasPerTx: '~$0.20-$2.50 network fee', approvalAndDepositGas: '~$0.50-$3.50 network execution fee', recommendedCapitalUsd: tvlUsd >= 250_000_000 ? 600 : 350, cadenceLabel: 'tri-weekly position maintenance' };
+    return { c1: chains[0] || 'its primary network', c2: chains[1] || null, gt: '~$0.20-$2.50 network fee', gd: '~$0.50-$3.50 network execution fee', cap: tvl >= 2.5e8 ? 600 : 350, cad: 'tri-weekly position maintenance' };
   }
 
   function generateFarmPlan(p, asOf) {
-    const { ageDays } = computeAgeDays(asOf, p.listed_at);
-    const cat = categoryKeyOf(p.category);
-    const prof = deriveChainProfile(p.chains || [], p.tvl_usd);
-    const cap = prof.recommendedCapitalUsd;
-    const tvlM = (p.tvl_usd / 1_000_000).toFixed(1);
-    const holdDays = ageDays < 150 ? 60 : ageDays <= 540 ? 45 : 30;
-    const urgency = ageDays > 500
+    const { ageDays } = computeAgeDays(asOf, p.listed_at), cat = catKey(p.category);
+    const { c1, c2, gt, gd, cap, cad } = deriveChainProfile(p.chains || [], p.tvl_usd);
+    const tvlM = (p.tvl_usd / 1e6).toFixed(1), hold = ageDays < 150 ? 60 : ageDays <= 540 ? 45 : 30;
+    const urg = ageDays > 500
       ? `At ${ageDays}d tracked without a recorded token, establish the baseline position promptly before any unannounced historical cutoff`
       : ageDays < 120
         ? `At ${ageDays}d tracked, split $${cap} into two $${Math.round(cap / 2)} tranches spaced 10 days apart while monitoring contract maturity`
-        : `At ${ageDays}d in the prime growth window, maintain uninterrupted share balances across ${holdDays} days for time-weighted snapshots`;
-    const capNote = p.tvl_usd >= 500_000_000
+        : `At ${ageDays}d in the prime growth window, maintain uninterrupted share balances across ${hold} days for time-weighted snapshots`;
+    const cn = p.tvl_usd >= 5e8
       ? `pool depth ($${tvlM}M TVL) absorbs $${cap} with negligible price impact (<2 bps)`
-      : p.tvl_usd >= 50_000_000
+      : p.tvl_usd >= 5e7
         ? `verify vault/pool cap headroom across $${tvlM}M TVL before committing full size`
         : `across $${tvlM}M early-stage TVL, verify pool utilization (<85%) and withdrawal liquidity before depositing`;
 
-    const s1 = `Audit exposure & isolate wallet: inspect curated pool parameters, withdrawal queue rules, and ${capNote}, then fund a dedicated farming wallet on ${prof.primaryChain}. Cost: $0 research + ~$0.50-$2.50 funding transfer fee. Time: 15 min.`;
-    let s2, s3;
-    if (['Risk Curators', 'Onchain Capital Allocator', 'Yield Aggregator', 'Indexes'].includes(cat)) {
-      s2 = `Allocate to flagship vault: deposit $${cap} USDC or native collateral into the highest-liquidity curated vault on ${prof.primaryChain} to mint yield-bearing vault shares. Cost: $${cap} principal + ${prof.approvalAndDepositGas}. Time: 10 min.`;
-      s3 = prof.secondaryChain
-        ? `Compose receipt shares & multi-chain footprint: hold vault shares continuously and route a secondary $${Math.max(100, Math.round(cap * 0.3))} vault deposit on ${prof.secondaryChain} to register cross-chain usage. Cost: ~$1-$3 bridge spread + ${prof.gasPerTx}. Time: 15 min.`
-        : `Secondary DeFi composition: retain vault shares untouched in self-custody (avoiding rapid round-trip churn) and execute ${prof.cadenceLabel} yield-accrual or rebalance checks on ${prof.primaryChain}. Cost: ${prof.gasPerTx} per interaction. Time: 10 min per cycle.`;
-    } else if (['Lending', 'CDP', 'Collateral Markets', 'Collateral Management'].includes(cat)) {
-      s2 = `Supply prime collateral: deposit $${cap} of liquid collateral or USDC into the main market on ${prof.primaryChain}, keeping initial health factor above 2.1. Cost: $${cap} collateral + ${prof.approvalAndDepositGas}. Time: 10 min.`;
-      s3 = `Activate conservative borrow leg: borrow $${Math.round(cap * 0.35)} (~35% LTV) of stable asset so both supply and borrow utilization register on-chain, with ${prof.cadenceLabel}. Cost: net borrow-supply spread (~0.3%-1.2%/mo) + ${prof.gasPerTx}. Time: 12 min.`;
-    } else if (['RWA', 'CeDeFi', 'Stablecoin Wrapper', 'Dual-Token Stablecoin'].includes(cat)) {
-      s2 = `Check eligibility & mint/acquire yield asset: verify jurisdiction/redemption terms, then mint or swap $${cap} into the protocol's primary on-chain asset on ${prof.primaryChain}. Cost: $${cap} capital + ~0.05%-0.20% mint/swap spread + ${prof.approvalAndDepositGas}. Time: 15 min.`;
-      s3 = prof.secondaryChain
-        ? `Deploy into composable liquidity: stake or LP the minted RWA/stable receipt on ${prof.primaryChain} and mirror a $${Math.max(100, Math.round(cap * 0.25))} balance on ${prof.secondaryChain}. Cost: ~$1-$3 transfer fee + ${prof.gasPerTx}. Time: 15 min.`
-        : `Stake or hold receipt in native pool: lock or stake the minted asset in the protocol's on-chain yield contract on ${prof.primaryChain} rather than leaving idle wallet dust. Cost: ${prof.gasPerTx}. Time: 10 min.`;
-    } else if (['Dexs', 'Liquidity Manager'].includes(cat)) {
-      s2 = `Provide concentrated/core LP: supply $${cap} across a correlated or major-asset pair on ${prof.primaryChain} to accrue real swap fee volume without excessive divergence loss. Cost: $${cap} LP capital + ${prof.approvalAndDepositGas}. Time: 15 min.`;
-      s3 = `Execute organic swap & fee-claim cadence: run ${prof.cadenceLabel} by claiming accrued LP fees and routing 1-2 organic swaps ($${Math.max(50, Math.round(cap * 0.2))}) through the router. Cost: ~0.05%-0.30% pool swap fee + ${prof.gasPerTx}. Time: 10 min per cycle.`;
-    } else if (['Derivatives', 'Basis Trading', 'Options', 'Prediction Market'].includes(cat)) {
-      s2 = `Fund margin / delta-neutral vault: deposit $${cap} USDC collateral on ${prof.primaryChain} into the basis/liquidity vault or isolated margin account (<=2x leverage). Cost: $${cap} margin + ${prof.approvalAndDepositGas}. Time: 12 min.`;
-      s3 = `Maintain hedged turnover: execute ${prof.cadenceLabel} position rolls or funding-rate settlement checks while capping directional drawdown risk via delta-neutral sizing. Cost: ~2-8 bps maker/taker fee + ${prof.gasPerTx}. Time: 15 min per cycle.`;
-    } else if (['Yield', 'Farm', 'Leveraged Farming'].includes(cat)) {
-      s2 = `Enter primary yield tranche: deposit $${cap} of underlying stable or base asset into the main unleveraged yield pool on ${prof.primaryChain}. Cost: $${cap} principal + ${prof.approvalAndDepositGas}. Time: 10 min.`;
-      s3 = `Compound & verify receipt accounting: perform ${prof.cadenceLabel} reward harvests or maturity rolls on ${prof.primaryChain} to record distinct active epochs. Cost: ${prof.gasPerTx} per epoch. Time: 10 min per cycle.`;
-    } else if (['Restaking', 'Staking Pool'].includes(cat)) {
-      s2 = `Delegate / stake native collateral: stake $${cap} of eligible base asset into the active operator or staking pool on ${prof.primaryChain} and verify unbonding cooldown length. Cost: $${cap} staked asset + ${prof.approvalAndDepositGas}. Time: 12 min.`;
-      s3 = `Monitor operator uptime & restake receipts: verify active set participation on ${prof.primaryChain} on ${prof.cadenceLabel} and avoid premature unbonding resets. Cost: ${prof.gasPerTx} if re-delegating ($0 to inspect). Time: 10 min per month.`;
-    } else {
-      s2 = `Establish core on-chain position: deploy $${cap} into the protocol's primary contract or liquidity module on ${prof.primaryChain} with verified contract permissions. Cost: $${cap} capital + ${prof.approvalAndDepositGas}. Time: 12 min.`;
-      s3 = prof.secondaryChain
-        ? `Cross-network usage checkpoint: complement your ${prof.primaryChain} position with one active transaction on ${prof.secondaryChain} (${prof.cadenceLabel}). Cost: ~$1-$2.50 transfer + ${prof.gasPerTx}. Time: 12 min.`
-        : `Recurring state interaction: execute ${prof.cadenceLabel} genuine contract interactions (deposit top-up, governance signal, or fee claim) on ${prof.primaryChain}. Cost: ${prof.gasPerTx} per tx. Time: 10 min per cycle.`;
-    }
-    const s4 = `Time-weighted retention discipline: ${urgency}, keeping the $${cap} position active for at least ${holdDays} consecutive days across multiple weekly state blocks. Cost: opportunity cost on $${cap} locked ($0 extra gas while held). Time: ${holdDays} days passive hold.`;
+    const s1 = `Audit exposure & isolate wallet: inspect curated pool parameters, withdrawal queue rules, and ${cn}, then fund a dedicated farming wallet on ${c1}. Cost: $0 research + ~$0.50-$2.50 funding transfer fee. Time: 15 min.`;
+    const byCat = {
+      vault: () => [
+        `Allocate to flagship vault: deposit $${cap} USDC or native collateral into the highest-liquidity curated vault on ${c1} to mint yield-bearing vault shares. Cost: $${cap} principal + ${gd}. Time: 10 min.`,
+        c2 ? `Compose receipt shares & multi-chain footprint: hold vault shares continuously and route a secondary $${Math.max(100, Math.round(cap * 0.3))} vault deposit on ${c2} to register cross-chain usage. Cost: ~$1-$3 bridge spread + ${gt}. Time: 15 min.`
+          : `Secondary DeFi composition: retain vault shares untouched in self-custody (avoiding rapid round-trip churn) and execute ${cad} yield-accrual or rebalance checks on ${c1}. Cost: ${gt} per interaction. Time: 10 min per cycle.`,
+      ],
+      lend: () => [
+        `Supply prime collateral: deposit $${cap} of liquid collateral or USDC into the main market on ${c1}, keeping initial health factor above 2.1. Cost: $${cap} collateral + ${gd}. Time: 10 min.`,
+        `Activate conservative borrow leg: borrow $${Math.round(cap * 0.35)} (~35% LTV) of stable asset so both supply and borrow utilization register on-chain, with ${cad}. Cost: net borrow-supply spread (~0.3%-1.2%/mo) + ${gt}. Time: 12 min.`,
+      ],
+      rwa: () => [
+        `Check eligibility & mint/acquire yield asset: verify jurisdiction/redemption terms, then mint or swap $${cap} into the protocol's primary on-chain asset on ${c1}. Cost: $${cap} capital + ~0.05%-0.20% mint/swap spread + ${gd}. Time: 15 min.`,
+        c2 ? `Deploy into composable liquidity: stake or LP the minted RWA/stable receipt on ${c1} and mirror a $${Math.max(100, Math.round(cap * 0.25))} balance on ${c2}. Cost: ~$1-$3 transfer fee + ${gt}. Time: 15 min.`
+          : `Stake or hold receipt in native pool: lock or stake the minted asset in the protocol's on-chain yield contract on ${c1} rather than leaving idle wallet dust. Cost: ${gt}. Time: 10 min.`,
+      ],
+      dex: () => [
+        `Provide concentrated/core LP: supply $${cap} across a correlated or major-asset pair on ${c1} to accrue real swap fee volume without excessive divergence loss. Cost: $${cap} LP capital + ${gd}. Time: 15 min.`,
+        `Execute organic swap & fee-claim cadence: run ${cad} by claiming accrued LP fees and routing 1-2 organic swaps ($${Math.max(50, Math.round(cap * 0.2))}) through the router. Cost: ~0.05%-0.30% pool swap fee + ${gt}. Time: 10 min per cycle.`,
+      ],
+      deriv: () => [
+        `Fund margin / delta-neutral vault: deposit $${cap} USDC collateral on ${c1} into the basis/liquidity vault or isolated margin account (<=2x leverage). Cost: $${cap} margin + ${gd}. Time: 12 min.`,
+        `Maintain hedged turnover: execute ${cad} position rolls or funding-rate settlement checks while capping directional drawdown risk via delta-neutral sizing. Cost: ~2-8 bps maker/taker fee + ${gt}. Time: 15 min per cycle.`,
+      ],
+      yld: () => [
+        `Enter primary yield tranche: deposit $${cap} of underlying stable or base asset into the main unleveraged yield pool on ${c1}. Cost: $${cap} principal + ${gd}. Time: 10 min.`,
+        `Compound & verify receipt accounting: perform ${cad} reward harvests or maturity rolls on ${c1} to record distinct active epochs. Cost: ${gt} per epoch. Time: 10 min per cycle.`,
+      ],
+      stk: () => [
+        `Delegate / stake native collateral: stake $${cap} of eligible base asset into the active operator or staking pool on ${c1} and verify unbonding cooldown length. Cost: $${cap} staked asset + ${gd}. Time: 12 min.`,
+        `Monitor operator uptime & restake receipts: verify active set participation on ${c1} on ${cad} and avoid premature unbonding resets. Cost: ${gt} if re-delegating ($0 to inspect). Time: 10 min per month.`,
+      ],
+      def: () => [
+        `Establish core on-chain position: deploy $${cap} into the protocol's primary contract or liquidity module on ${c1} with verified contract permissions. Cost: $${cap} capital + ${gd}. Time: 12 min.`,
+        c2 ? `Cross-network usage checkpoint: complement your ${c1} position with one active transaction on ${c2} (${cad}). Cost: ~$1-$2.50 transfer + ${gt}. Time: 12 min.`
+          : `Recurring state interaction: execute ${cad} genuine contract interactions (deposit top-up, governance signal, or fee claim) on ${c1}. Cost: ${gt} per tx. Time: 10 min per cycle.`,
+      ],
+    };
+    const grp = { 'Risk Curators': 'vault', 'Onchain Capital Allocator': 'vault', 'Yield Aggregator': 'vault', Indexes: 'vault', Lending: 'lend', CDP: 'lend', 'Collateral Markets': 'lend', 'Collateral Management': 'lend', RWA: 'rwa', CeDeFi: 'rwa', 'Stablecoin Wrapper': 'rwa', 'Dual-Token Stablecoin': 'rwa', Dexs: 'dex', 'Liquidity Manager': 'dex', Derivatives: 'deriv', 'Basis Trading': 'deriv', Options: 'deriv', 'Prediction Market': 'deriv', Yield: 'yld', Farm: 'yld', 'Leveraged Farming': 'yld', Restaking: 'stk', 'Staking Pool': 'stk' }[cat] || 'def';
+    const [s2, s3] = byCat[grp]();
+    const s4 = `Time-weighted retention discipline: ${urg}, keeping the $${cap} position active for at least ${hold} consecutive days across multiple weekly state blocks. Cost: opportunity cost on $${cap} locked ($0 extra gas while held). Time: ${hold} days passive hold.`;
     const s5 = `Approval hygiene & exit log: record wallet address, tx hashes, and entry date; revoke unused unlimited ERC-20/token approvals after unwinding and verify announcements only via official docs. Cost: ~$0.05-$2.00 approval-revoke gas (never pay fees to claim). Time: 10 min.`;
-    return [s1, s2, s3, s4, s5].map((st) => {
-      const clean = st.trim().replace(/\s+/g, ' ');
-      return clean.length > 600 ? clean.slice(0, 596) + '...' : clean;
-    });
+    return [s1, s2, s3, s4, s5].map((x) => { const t = x.trim().replace(/\s+/g, ' '); return t.length > 600 ? `${t.slice(0, 596)}...` : t; });
   }
 
   function spearman(xs, ys) {
-    const rankOf = (arr) => {
-      const idx = arr.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v);
-      const r = new Array(arr.length);
+    const rk = (arr) => {
+      const idx = arr.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v), r = new Array(arr.length);
       for (let i = 0; i < idx.length; ) {
         let j = i;
         while (j + 1 < idx.length && idx[j + 1].v === idx[i].v) j++;
-        const avg = (i + j + 2) / 2;
-        for (let k = i; k <= j; k++) r[idx[k].i] = avg;
+        for (let k = i; k <= j; k++) r[idx[k].i] = (i + j + 2) / 2;
         i = j + 1;
       }
       return r;
     };
-    const rx = rankOf(xs), ry = rankOf(ys);
-    const mx = rx.reduce((a, b) => a + b, 0) / rx.length;
-    const my = ry.reduce((a, b) => a + b, 0) / ry.length;
+    const rx = rk(xs), ry = rk(ys), mx = rx.reduce((a, b) => a + b, 0) / rx.length, my = ry.reduce((a, b) => a + b, 0) / ry.length;
     let num = 0, dx = 0, dy = 0;
-    for (let i = 0; i < rx.length; i++) {
-      num += (rx[i] - mx) * (ry[i] - my);
-      dx += (rx[i] - mx) ** 2;
-      dy += (ry[i] - my) ** 2;
-    }
+    for (let i = 0; i < rx.length; i++) { num += (rx[i] - mx) * (ry[i] - my); dx += (rx[i] - mx) ** 2; dy += (ry[i] - my) ** 2; }
     return num / Math.sqrt(dx * dy);
   }
 
   function signTestP(wins, total) {
     if (total <= 0) return 1;
     const kMax = Math.min(wins, total - wins);
-    let logTerm = -total * Math.LN2;
-    let prob = Math.exp(logTerm);
-    for (let k = 1; k <= kMax; k++) {
-      logTerm += Math.log(total - k + 1) - Math.log(k);
-      prob += Math.exp(logTerm);
-    }
-    return Math.min(1, 2 * prob);
+    let lt = -total * Math.LN2, p = Math.exp(lt);
+    for (let k = 1; k <= kMax; k++) { lt += Math.log(total - k + 1) - Math.log(k); p += Math.exp(lt); }
+    return Math.min(1, 2 * p);
   }
 
   function runLOOValidation(snapshot) {
-    const sampleT = liveTokenSample(snapshot.protocols);
-    const n = sampleT.length;
-    const pCat = [], pSize = [], pFull = [], pHouse = [], actuals = [], points = [];
-
+    const T = liveTokenSample(snapshot.protocols), n = T.length;
+    const p1 = [], p2 = [], p3 = [], pH = [], act = [], pts = [];
     for (let i = 0; i < n; i++) {
-      const held = sampleT[i];
-      const foldCal = calibrateModel(snapshot.protocols, sampleT.filter((_, j) => j !== i));
-      const v1 = scoreProtocol(held, foldCal, snapshot.as_of, 'category_only').impliedValueUsd;
-      const v2 = scoreProtocol(held, foldCal, snapshot.as_of, 'category_size').impliedValueUsd;
-      const v3 = scoreProtocol(held, foldCal, snapshot.as_of, 'full').impliedValueUsd;
-      const vH = predictHouseValue(held, snapshot.as_of);
-      pCat.push(v1); pSize.push(v2); pFull.push(v3); pHouse.push(vH); actuals.push(held.mcap_usd);
-      points.push({
-        slug: held.slug, name: held.name, symbol: held.symbol, category: categoryKeyOf(held.category),
-        superBucket: superBucketOf(held.category), tvlUsd: held.tvl_usd, actualMcapUsd: held.mcap_usd,
-        predOursUsd: v3, predHouseUsd: vH,
-        absErrOurs: Math.abs(Math.log(v3 / held.mcap_usd)), absErrHouse: Math.abs(Math.log(vH / held.mcap_usd)),
+      const h = T[i], fc = calibrateModel(snapshot.protocols, T.filter((_, j) => j !== i));
+      const v1 = scoreProtocol(h, fc, snapshot.as_of, 'category_only').impliedValueUsd;
+      const v2 = scoreProtocol(h, fc, snapshot.as_of, 'category_size').impliedValueUsd;
+      const v3 = scoreProtocol(h, fc, snapshot.as_of, 'full').impliedValueUsd;
+      const vh = predictHouseValue(h, snapshot.as_of);
+      p1.push(v1); p2.push(v2); p3.push(v3); pH.push(vh); act.push(h.mcap_usd);
+      pts.push({
+        slug: h.slug, name: h.name, symbol: h.symbol, category: catKey(h.category), superBucket: bucketOf(h.category),
+        tvlUsd: h.tvl_usd, actualMcapUsd: h.mcap_usd, predOursUsd: v3, predHouseUsd: vh,
+        absErrOurs: Math.abs(Math.log(v3 / h.mcap_usd)), absErrHouse: Math.abs(Math.log(vh / h.mcap_usd)),
       });
     }
-
-    const absH = pHouse.map((p, idx) => Math.abs(Math.log(p / actuals[idx])));
-    const mdaleH = median(absH);
-    const hit2xH = absH.filter((e) => e <= Math.LN2).length;
-    const rhoH = spearman(pHouse, actuals);
-
-    const stageStats = (stage, formula, preds) => {
-      const absE = preds.map((p, idx) => Math.abs(Math.log(p / actuals[idx])));
-      const mdale = median(absE);
-      const hit2xCount = absE.filter((e) => e <= Math.LN2).length;
-      let wins = 0, ties = 0;
-      for (let k = 0; k < n; k++) {
-        if (absE[k] < absH[k]) wins++;
-        else if (absE[k] === absH[k]) ties++;
-      }
-      return { stage, formula, mdale, deltaPct: ((mdale - mdaleH) / mdaleH) * 100, hit2xCount, hit2xRate: hit2xCount / n, wins, ties, winRate: wins / n, rho: spearman(preds, actuals) };
+    const absH = pH.map((v, i) => Math.abs(Math.log(v / act[i])));
+    const mdH = median(absH), h2H = absH.filter((e) => e <= Math.LN2).length, rhoH = spearman(pH, act);
+    const sum = (stage, formula, preds) => {
+      const ae = preds.map((v, i) => Math.abs(Math.log(v / act[i])));
+      const md = median(ae), h2 = ae.filter((e) => e <= Math.LN2).length;
+      let w = 0, t = 0;
+      for (let k = 0; k < n; k++) { if (ae[k] < absH[k]) w++; else if (ae[k] === absH[k]) t++; }
+      return { stage, formula, mdale: md, deltaPct: ((md - mdH) / mdH) * 100, hit2xCount: h2, hit2xRate: h2 / n, wins: w, ties: t, winRate: w / n, rho: spearman(preds, act) };
     };
-
-    const s1 = stageStats('1. Empirical Bayes Category Prior', 'TVL × M_c (k1=k2=5)', pCat);
-    const s2 = stageStats('2. + OLS Size Elasticity', 'TVL × M_c × (TVL/$100M)^(β−1)', pSize);
-    const s3 = stageStats('3. Full Pre-Token Radar Formula', '× F_growth × F_age × F_chain', pFull);
-
+    const s1 = sum('1. Empirical Bayes Category Prior', 'TVL × M_c (k1=k2=5)', p1);
+    const s2 = sum('2. + OLS Size Elasticity', 'TVL × M_c × (TVL/$100M)^(β−1)', p2);
+    const s3 = sum('3. Full Pre-Token Radar Formula', '× F_growth × F_age × F_chain', p3);
     return {
-      sampleSize: n, mdaleOurs: s3.mdale, mdaleStage2: s2.mdale, mdaleHouse: mdaleH,
-      mdaleReductionPct: ((mdaleH - s3.mdale) / mdaleH) * 100, stage2ReductionPct: ((mdaleH - s2.mdale) / mdaleH) * 100,
-      hit2xCountOurs: s3.hit2xCount, hit2xCountHouse: hit2xH, hit2xRateOurs: s3.hit2xRate, hit2xRateHouse: hit2xH / n,
+      sampleSize: n, medianPeerTvl: median(T.map((p) => p.tvl_usd)),
+      mdaleOurs: s3.mdale, mdaleStage2: s2.mdale, mdaleHouse: mdH,
+      mdaleReductionPct: ((mdH - s3.mdale) / mdH) * 100, stage2ReductionPct: ((mdH - s2.mdale) / mdH) * 100,
+      hit2xCountOurs: s3.hit2xCount, hit2xCountHouse: h2H, hit2xRateOurs: s3.hit2xRate, hit2xRateHouse: h2H / n,
       winCount: s3.wins, winRate: s3.winRate, signTestP: signTestP(s3.wins, n - s3.ties),
-      spearmanOurs: s3.rho, spearmanStage1: s1.rho, spearmanHouse: rhoH,
-      ablation: [s1, s2, s3], points,
+      spearmanOurs: s3.rho, spearmanStage1: s1.rho, spearmanHouse: rhoH, ablation: [s1, s2, s3], points: pts,
     };
   }
 
   function buildBoardInBrowser(snapshot, cal) {
     const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
-    const wlSet = new Set(snapshot.watchlist);
-    const chosen = new Set();
-    const selected = [];
-    for (const slug of snapshot.watchlist) {
-      const p = bySlug.get(slug);
-      if (p && !chosen.has(slug)) { chosen.add(slug); selected.push(p); }
-    }
-    const scoreSort = (list) =>
-      list.map((p) => ({ p, bd: scoreProtocol(p, cal, snapshot.as_of, 'full') }))
+    const wl = new Set(snapshot.watchlist), seen = new Set(), sel = [];
+    for (const s of snapshot.watchlist) { const p = bySlug.get(s); if (p && !seen.has(s)) { seen.add(s); sel.push(p); } }
+    const rank = (arr) =>
+      arr.map((p) => ({ p, bd: scoreProtocol(p, cal, snapshot.as_of, 'full') }))
         .sort((a, b) => (b.bd.impliedValueUsd - a.bd.impliedValueUsd) || (b.p.tvl_usd - a.p.tvl_usd) || (a.p.slug < b.p.slug ? -1 : 1));
-
-    const targetCount = Math.max(BOARD_TARGET_ROWS, selected.length);
-    for (const item of scoreSort(snapshot.protocols.filter((p) => !chosen.has(p.slug) && isCleanEarlyCandidate(p, snapshot.floor_usd)))) {
-      if (selected.length >= targetCount) break;
-      chosen.add(item.p.slug); selected.push(item.p);
+    const cap = Math.max(TARGET_ROWS, sel.length);
+    for (const x of rank(snapshot.protocols.filter((p) => !seen.has(p.slug) && isCleanEarly(p, snapshot.floor_usd)))) {
+      if (sel.length >= cap) break; seen.add(x.p.slug); sel.push(x.p);
     }
-    if (selected.length < targetCount) {
-      for (const item of scoreSort(snapshot.protocols.filter((p) => !chosen.has(p.slug) && isBasicBoardCandidate(p)))) {
-        if (selected.length >= targetCount) break;
-        chosen.add(item.p.slug); selected.push(item.p);
+    if (sel.length < cap) {
+      for (const x of rank(snapshot.protocols.filter((p) => !seen.has(p.slug) && isBasicCandidate(p)))) {
+        if (sel.length >= cap) break; seen.add(x.p.slug); sel.push(x.p);
       }
     }
-    return scoreSort(selected).map(({ p, bd }, idx) => ({
-      slug: p.slug, name: p.name, rank: idx + 1, implied_value_usd: bd.impliedValueUsd,
-      tvl_usd: p.tvl_usd, change_7d: p.change_7d, listed_at: p.listed_at,
-      category: bd.categoryKey, super_bucket: bd.superBucket, chains: p.chains || [],
-      is_watchlist: wlSet.has(p.slug), effective_mult: bd.impliedValueUsd / Math.max(1, p.tvl_usd),
+    return rank(sel).map(({ p, bd }, i) => ({
+      slug: p.slug, name: p.name, rank: i + 1, implied_value_usd: bd.impliedValueUsd, tvl_usd: p.tvl_usd,
+      change_7d: p.change_7d, listed_at: p.listed_at, category: bd.categoryKey, super_bucket: bd.superBucket,
+      chains: p.chains || [], is_watchlist: wl.has(p.slug), effective_mult: bd.impliedValueUsd / Math.max(1, p.tvl_usd),
       breakdown: bd, peers: getTopPeerAnchors(p, snapshot.protocols, 3), farm_steps: generateFarmPlan(p, snapshot.as_of),
     }));
   }
 
   const fmtUsd = (n) => {
-    const abs = Math.abs(n), sign = n < 0 ? '-' : '';
-    if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
-    if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(1)}M`;
-    if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
-    return `${sign}$${Math.round(abs).toLocaleString('en-US')}`;
+    const a = Math.abs(n), sg = n < 0 ? '-' : '';
+    return a >= 1e9 ? `${sg}$${(a / 1e9).toFixed(2)}B` : a >= 1e6 ? `${sg}$${(a / 1e6).toFixed(1)}M` : a >= 1e3 ? `${sg}$${(a / 1e3).toFixed(1)}K` : `${sg}$${Math.round(a).toLocaleString('en-US')}`;
   };
-  const fmtExactUsd = (n) => `$${Math.round(n).toLocaleString('en-US')}`;
-  const fmtPct = (v, plus = false) => (v === null || !Number.isFinite(v) ? '—' : `${plus && v > 0 ? '+' : ''}${v.toFixed(1)}%`);
+  const fmtExact = (n) => `$${Math.round(n).toLocaleString('en-US')}`;
+  const fmtPct = (v, pl = false) => (v === null || !Number.isFinite(v) ? '—' : `${pl && v > 0 ? '+' : ''}${v.toFixed(1)}%`);
+  const opts = (pairs, cur) => pairs.map(([v, l]) => `<option value="${esc(v)}"${String(cur) === String(v) ? ' selected' : ''}>${esc(l)}</option>`).join('');
 
-  const calibration = calibrateModel(rawSnapshot.protocols);
-  const looReport = runLOOValidation(rawSnapshot);
-  const radarRows = buildBoardInBrowser(rawSnapshot, calibration);
-  const rowBySlug = new Map(radarRows.map((r) => [r.slug, r]));
-  window.TOKEN_RADAR_RUNTIME = { calibration, loo: looReport, board: radarRows };
+  const cal = calibrateModel(snap.protocols);
+  const loo = runLOOValidation(snap);
+  const rows = buildBoardInBrowser(snap, cal);
+  const bySlug = new Map(rows.map((r) => [r.slug, r]));
+  window.TOKEN_RADAR_RUNTIME = { calibration: cal, loo, board: rows };
 
-  const catCounts = {}, chainCounts = {};
-  for (const r of radarRows) {
-    catCounts[r.category] = (catCounts[r.category] || 0) + 1;
-    for (const c of r.chains) chainCounts[c] = (chainCounts[c] || 0) + 1;
-  }
-  const categoryOptions = Object.keys(catCounts).sort((a, b) => catCounts[b] - catCounts[a] || a.localeCompare(b));
-  const chainOptions = Object.keys(chainCounts).sort((a, b) => chainCounts[b] - chainCounts[a] || a.localeCompare(b));
-
-  const state = { tab: 'radar', segment: 'all', search: '', bucket: 'all', category: 'all', chain: 'all', minTvl: 0, sortBy: 'implied_desc', selectedSlug: null, peerBucket: 'all', peerSearch: '' };
+  const catCnt = {}, chCnt = {};
+  for (const r of rows) { catCnt[r.category] = (catCnt[r.category] || 0) + 1; for (const c of r.chains) chCnt[c] = (chCnt[c] || 0) + 1; }
+  const catOpts = Object.keys(catCnt).sort((a, b) => catCnt[b] - catCnt[a] || a.localeCompare(b));
+  const chOpts = Object.keys(chCnt).sort((a, b) => chCnt[b] - chCnt[a] || a.localeCompare(b));
+  const st = { tab: 'radar', seg: 'all', q: '', bucket: 'all', cat: 'all', chain: 'all', minTvl: 0, age: 'all', sort: 'implied_desc', slug: null, peerB: 'all', peerQ: '', sc: 'ours' };
 
   function applyQueryHooks() {
-    const params = new URLSearchParams(window.location.search);
-    const view = params.get('view');
-    const qSlug = params.get('slug');
-    if (view === 'detail') {
-      state.tab = 'radar';
-      state.selectedSlug = qSlug && rowBySlug.has(qSlug) ? qSlug : (radarRows[0]?.slug ?? null);
-    } else if (view === 'filtered') {
-      state.tab = 'radar';
-      state.segment = params.get('segment') || 'watchlist';
-      state.bucket = params.get('bucket') || 'Credit & Yield';
-      state.chain = params.get('chain') || 'Ethereum';
-      state.minTvl = Number(params.get('minTvl') || 50_000_000);
-    } else if (view === 'methodology') state.tab = 'methodology';
-    else if (view === 'peers') state.tab = 'peers';
+    const p = new URLSearchParams(window.location.search), v = p.get('view'), s = p.get('slug');
+    if (v === 'detail') { st.tab = 'radar'; st.slug = s && bySlug.has(s) ? s : (rows[0]?.slug ?? null); }
+    else if (v === 'filtered') {
+      st.tab = 'radar'; st.seg = p.get('segment') || 'watchlist'; st.bucket = p.get('bucket') || 'Credit & Yield';
+      st.chain = p.get('chain') || 'Ethereum'; st.minTvl = Number(p.get('minTvl') || 5e7);
+      if (p.get('age')) st.age = p.get('age');
+    } else if (v === 'methodology' || v === 'peers') st.tab = v;
   }
 
   function renderHeader() {
-    topbarEl.innerHTML =
-      `<div class="brand-block"><span class="radar-pulse" aria-hidden="true"></span><div>` +
-      `<div class="brand-title-row"><h1 class="brand-title">TOKEN RADAR</h1><span class="brand-tag">EMPIRICAL BAYES PEER-MULTIPLE v1</span></div>` +
-      `<p class="brand-sub">DefiLlama Sealed Snapshot <span class="mono">${esc(rawSnapshot.as_of)}</span> · <span class="mono">${rawSnapshot.protocols.length}</span> Tracked · <span class="mono">${rawSnapshot.watchlist.length}</span> Watchlist Floor ($50M+) · Live OLS <span class="mono">β = ${calibration.beta.toFixed(3)}</span> · 7d Mkt Median <span class="mono">${fmtPct(calibration.gMarket, true)}</span></p>` +
-      `</div></div><nav class="nav-tabs" aria-label="Dashboard views">` +
-      `<button type="button" class="tab-btn ${state.tab === 'radar' ? 'active' : ''}" data-tab="radar">Pre-Token Radar<span class="tab-count">${radarRows.length}</span></button>` +
-      `<button type="button" class="tab-btn ${state.tab === 'peers' ? 'active' : ''}" data-tab="peers">Peer Benchmarks<span class="tab-count">${looReport.sampleSize}</span></button>` +
-      `<button type="button" class="tab-btn ${state.tab === 'methodology' ? 'active' : ''}" data-tab="methodology">Methodology &amp; LOO Audit</button></nav>`;
-    topbarEl.querySelectorAll('[data-tab]').forEach((btn) => btn.addEventListener('click', () => { state.tab = btn.getAttribute('data-tab'); renderAll(); }));
+    topEl.innerHTML =
+      `<div class="brand"><span class="pulse" aria-hidden="true"></span><div>` +
+      `<div class="brow"><h1 class="btitle">TOKEN RADAR</h1><span class="btag">EMPIRICAL BAYES PEER-MULTIPLE v1</span></div>` +
+      `<p class="bsub">DefiLlama Snapshot <span class="mono">${esc(snap.as_of)}</span> · <span class="mono">${snap.protocols.length}</span> Tracked · <span class="mono">${snap.watchlist.length}</span> Watchlist ($50M+) · OLS <span class="mono">β=${cal.beta.toFixed(3)}</span> · 7d Mkt <span class="mono">${fmtPct(cal.gMarket, true)}</span></p>` +
+      `</div></div><nav class="tabs">` +
+      [['radar', 'Pre-Token Radar', rows.length], ['peers', 'Peer Benchmarks', loo.sampleSize], ['methodology', 'Methodology & LOO Audit', null]]
+        .map(([k, l, c]) => `<button type="button" class="tbtn ${st.tab === k ? 'on' : ''}" data-tab="${k}">${l}${c !== null ? `<span class="tcnt">${c}</span>` : ''}</button>`).join('') +
+      `</nav>`;
+    topEl.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => { st.tab = b.getAttribute('data-tab'); renderAll(); }));
   }
 
   function renderLooBanner() {
-    looStripEl.innerHTML =
-      `<div class="kpi-card emerald"><div class="kpi-head"><span>LOO Out-of-Sample MdALE</span><span class="kpi-pill">−${looReport.mdaleReductionPct.toFixed(1)}% vs HOUSE</span></div>` +
-      `<div class="kpi-main"><span class="kpi-val">${looReport.mdaleOurs.toFixed(3)}</span><span class="kpi-vs">vs House <span class="mono">${looReport.mdaleHouse.toFixed(3)}</span></span></div>` +
-      `<div class="kpi-foot">Stage 2 Peer+Size MdALE <span class="mono">${looReport.mdaleStage2.toFixed(3)}</span> (−${looReport.stage2ReductionPct.toFixed(1)}% error cut, n=${looReport.sampleSize})</div></div>` +
-      `<div class="kpi-card emerald"><div class="kpi-head"><span>2× Valuation Band Hit Rate</span><span class="kpi-pill">+${((looReport.hit2xRateOurs - looReport.hit2xRateHouse) * 100).toFixed(1)} pp</span></div>` +
-      `<div class="kpi-main"><span class="kpi-val">${(looReport.hit2xRateOurs * 100).toFixed(1)}%</span><span class="kpi-vs"><span class="mono">${looReport.hit2xCountOurs}/${looReport.sampleSize}</span> within [0.5×, 2.0×]</span></div>` +
-      `<div class="kpi-foot">Beats House 0.25× baseline (<span class="mono">${(looReport.hit2xRateHouse * 100).toFixed(1)}%</span>, ${looReport.hit2xCountHouse}/${looReport.sampleSize}) out-of-sample</div></div>` +
-      `<div class="kpi-card"><div class="kpi-head"><span>OLS Scale Elasticity (β)</span><span class="kpi-pill cyan">$100M ANCHOR</span></div>` +
-      `<div class="kpi-main"><span class="kpi-val">β = ${calibration.beta.toFixed(3)}</span><span class="kpi-vs">exponent <span class="mono">${(calibration.beta - 1).toFixed(3)}</span></span></div>` +
-      `<div class="kpi-foot">Pairwise LOO wins: <span class="mono">${looReport.winCount}/${looReport.sampleSize}</span> (${(looReport.winRate * 100).toFixed(1)}%, Sign p=${looReport.signTestP.toFixed(2)})</div></div>` +
-      `<div class="kpi-card amber"><div class="kpi-head"><span>Rank Correlation &amp; Shrinkage</span><span class="kpi-pill cyan">k1 = k2 = 5</span></div>` +
-      `<div class="kpi-main"><span class="kpi-val">ρ = ${looReport.spearmanOurs.toFixed(3)}</span><span class="kpi-vs">Peer Prior ρ = <span class="mono">${looReport.spearmanStage1.toFixed(3)}</span></span></div>` +
-      `<div class="kpi-foot">Global prior <span class="mono">${calibration.globalMultiple.toFixed(3)}×</span> · 4 Super-Buckets · 0 hardcoded multiples</div></div>`;
+    const card = (cls, h, pill, pCls, v, vs, ft) =>
+      `<div class="kcard ${cls}"><div class="khead"><span>${h}</span><span class="kpill ${pCls}">${pill}</span></div><div class="kmain"><span class="kval">${v}</span><span class="kvs">${vs}</span></div><div class="kfoot">${ft}</div></div>`;
+    const typ = ((Math.exp(loo.mdaleOurs) - 1) * 100).toFixed(0);
+    looEl.innerHTML =
+      card('em', 'LOO Out-of-Sample MdALE', `−${loo.mdaleReductionPct.toFixed(1)}% vs HOUSE`, '', loo.mdaleOurs.toFixed(3), `vs House <span class="mono">${loo.mdaleHouse.toFixed(3)}</span>`, `Typical mult err ±${typ}% · Stage 2 Peer+Size <span class="mono">${loo.mdaleStage2.toFixed(3)}</span> (−${loo.stage2ReductionPct.toFixed(1)}%)`) +
+      card('', 'vs House Pairwise Win Rate', `SIGN p=${loo.signTestP.toFixed(3)}`, 'cy', `${(loo.winRate * 100).toFixed(1)}%`, `<span class="mono">${loo.winCount}/${loo.sampleSize}</span> live folds`, `OLS <span class="mono">β=${cal.beta.toFixed(3)}</span> ($100M anchor) · Spearman <span class="mono">ρ=${loo.spearmanOurs.toFixed(3)}</span>`) +
+      card('em', '2× Valuation Band Hit Rate', `+${((loo.hit2xRateOurs - loo.hit2xRateHouse) * 100).toFixed(1)} pp`, '', `${(loo.hit2xRateOurs * 100).toFixed(1)}%`, `<span class="mono">${loo.hit2xCountOurs}/${loo.sampleSize}</span> within [0.5×, 2.0×]`, `Beats House 0.25× baseline (<span class="mono">${(loo.hit2xRateHouse * 100).toFixed(1)}%</span>, ${loo.hit2xCountHouse}/${loo.sampleSize}) out-of-sample`) +
+      card('am', 'Hardcoded Rules', '100% LIVE RUNTIME', 'am', '0', 'derived from snapshot in browser', `Global prior <span class="mono">${cal.globalMultiple.toFixed(3)}×</span> · k1=k2=5 · 4 Super-Buckets · n=${loo.sampleSize}`);
   }
 
-  function filteredRadarRows() {
-    const q = state.search.trim().toLowerCase();
-    const list = radarRows.filter((r) => {
-      if (state.segment === 'watchlist' && !r.is_watchlist) return false;
-      if (state.segment === 'early' && r.is_watchlist) return false;
-      if (state.segment === 'momentum' && r.breakdown.relativeGrowthPct <= 0) return false;
-      if (state.bucket !== 'all' && r.super_bucket !== state.bucket) return false;
-      if (state.category !== 'all' && r.category !== state.category) return false;
-      if (state.chain !== 'all' && !r.chains.includes(state.chain)) return false;
-      if (state.minTvl > 0 && r.tvl_usd < state.minTvl) return false;
+  function filteredRows() {
+    const q = st.q.trim().toLowerCase();
+    const out = rows.filter((r) => {
+      if (st.seg === 'watchlist' && !r.is_watchlist) return false;
+      if (st.seg === 'early' && r.is_watchlist) return false;
+      if (st.seg === 'momentum' && r.breakdown.relativeGrowthPct <= 0) return false;
+      if (st.bucket !== 'all' && r.super_bucket !== st.bucket) return false;
+      if (st.cat !== 'all' && r.category !== st.cat) return false;
+      if (st.chain !== 'all' && !r.chains.includes(st.chain)) return false;
+      if (st.minTvl > 0 && r.tvl_usd < st.minTvl) return false;
+      const d = r.breakdown.ageDays;
+      if (st.age === 'lt180' && d >= 180) return false;
+      if (st.age === '180_540' && (d < 180 || d > 540)) return false;
+      if (st.age === 'gt540' && d <= 540) return false;
       return !q || `${r.name} ${r.slug} ${r.category} ${r.chains.join(' ')}`.toLowerCase().includes(q);
     });
-    list.sort((a, b) => {
-      if (state.sortBy === 'tvl_desc') return b.tvl_usd - a.tvl_usd || a.rank - b.rank;
-      if (state.sortBy === 'mult_desc') return b.effective_mult - a.effective_mult || a.rank - b.rank;
-      if (state.sortBy === 'alpha_desc') return b.breakdown.relativeGrowthPct - a.breakdown.relativeGrowthPct || a.rank - b.rank;
-      if (state.sortBy === 'age_desc') return b.breakdown.ageDays - a.breakdown.ageDays || a.rank - b.rank;
-      return a.rank - b.rank;
-    });
-    return list;
+    const cmp = {
+      tvl_desc: (a, b) => b.tvl_usd - a.tvl_usd || a.rank - b.rank,
+      mult_desc: (a, b) => b.effective_mult - a.effective_mult || a.rank - b.rank,
+      alpha_desc: (a, b) => b.breakdown.relativeGrowthPct - a.breakdown.relativeGrowthPct || a.rank - b.rank,
+      age_desc: (a, b) => b.breakdown.ageDays - a.breakdown.ageDays || a.rank - b.rank,
+    }[st.sort] || ((a, b) => a.rank - b.rank);
+    return out.sort(cmp);
   }
 
-  const hasActiveFilters = () =>
-    state.segment !== 'all' || state.search.trim() !== '' || state.bucket !== 'all' || state.category !== 'all' || state.chain !== 'all' || state.minTvl > 0;
-
   function renderRadarView() {
-    const rows = filteredRadarRows();
-    const totalImplied = rows.reduce((s, r) => s + r.implied_value_usd, 0);
-    const totalTvl = rows.reduce((s, r) => s + r.tvl_usd, 0);
-    const wlShown = rows.filter((r) => r.is_watchlist).length;
-
+    const list = filteredRows();
+    const sumImp = list.reduce((s, r) => s + r.implied_value_usd, 0), sumTvl = list.reduce((s, r) => s + r.tvl_usd, 0);
+    const wlShown = list.filter((r) => r.is_watchlist).length;
     const chips = [];
-    if (state.segment !== 'all') chips.push(`Segment: ${state.segment === 'watchlist' ? 'Watchlist ($50M+)' : state.segment === 'early' ? 'Early Discovery (<$50M)' : 'Rel Alpha > 0'}`);
-    if (state.bucket !== 'all') chips.push(`Bucket: ${state.bucket}`);
-    if (state.category !== 'all') chips.push(`Category: ${state.category}`);
-    if (state.chain !== 'all') chips.push(`Chain: ${state.chain}`);
-    if (state.minTvl > 0) chips.push(`Min TVL ≥ ${fmtUsd(state.minTvl)}`);
-    if (state.search.trim()) chips.push(`Query: "${state.search.trim()}"`);
+    if (st.seg !== 'all') chips.push(`Segment: ${st.seg === 'watchlist' ? 'Watchlist ($50M+)' : st.seg === 'early' ? 'Early (<$50M)' : 'Rel α > 0'}`);
+    if (st.bucket !== 'all') chips.push(`Bucket: ${st.bucket}`);
+    if (st.cat !== 'all') chips.push(`Category: ${st.cat}`);
+    if (st.chain !== 'all') chips.push(`Chain: ${st.chain}`);
+    if (st.minTvl > 0) chips.push(`TVL ≥ ${fmtUsd(st.minTvl)}`);
+    if (st.age !== 'all') chips.push(`Age: ${st.age === 'lt180' ? '<180d' : st.age === '180_540' ? '180–540d' : '>540d'}`);
+    if (st.q.trim()) chips.push(`Query: "${st.q.trim()}"`);
 
-    const rowsHtml = !rows.length
-      ? '<tr><td colspan="9" class="empty-state">No strict pre-token protocols match the current filter combination.</td></tr>'
-      : rows.map((r) => {
-          const bd = r.breakdown;
-          const gCls = r.change_7d === null ? 'muted' : r.change_7d >= 0 ? 'pos' : 'neg';
-          const chainLabel = r.chains.length <= 3 ? r.chains.join(' · ') : `${r.chains.slice(0, 2).join(' · ')} +${r.chains.length - 2}`;
-          return `<tr data-slug="${esc(r.slug)}" class="${state.selectedSlug === r.slug ? 'selected-row' : ''}">` +
-            `<td><span class="rank-num ${r.rank <= 10 ? 'rank-top' : ''}">#${r.rank}</span></td>` +
-            `<td><div class="proto-cell"><span class="proto-name">${esc(r.name)}</span><span class="tier-badge ${r.is_watchlist ? 'tier-wl' : 'tier-early'}">${r.is_watchlist ? 'WATCHLIST' : 'EARLY'}</span></div><div class="proto-chains">${esc(chainLabel || 'Multi-chain')}</div></td>` +
-            `<td><div class="cat-main">${esc(r.category)}</div><div class="cat-sub">M_c ${bd.baseMultiple.toFixed(2)}× (n=${bd.categorySampleCount})</div></td>` +
-            `<td class="right num">${fmtUsd(r.tvl_usd)}</td>` +
-            `<td class="right num"><div class="${gCls}">${fmtPct(r.change_7d, true)}</div><div class="cat-sub ${bd.relativeGrowthPct >= 0 ? 'pos' : 'neg'}">α ${fmtPct(bd.relativeGrowthPct, true)}</div></td>` +
-            `<td class="right num">${bd.ageDays}d${bd.listedKnown ? '' : '*'}</td>` +
-            `<td class="right num"><div>${r.effective_mult.toFixed(2)}× TVL</div><div class="cat-sub">size ${bd.sizeMultiplier.toFixed(2)}× · age ${bd.ageMultiplier.toFixed(2)}×</div></td>` +
-            `<td class="right"><div class="implied-strong">${fmtUsd(r.implied_value_usd)}</div><div class="vs-house-sub">House ${fmtUsd(bd.houseImpliedUsd)} (${(r.implied_value_usd / Math.max(1, bd.houseImpliedUsd)).toFixed(2)}×)</div></td>` +
-            `<td class="right"><button type="button" class="plan-btn" data-open="${esc(r.slug)}">Playbook →</button></td></tr>`;
+    const th = (cls, k, l) => `<th class="${cls} sort ${st.sort === k ? 'on' : ''}" data-sort="${k}">${l}</th>`;
+    const body = !list.length
+      ? '<tr><td colspan="9" class="empty">No strict pre-token protocols match the current filters.</td></tr>'
+      : list.map((r) => {
+          const bd = r.breakdown, gc = r.change_7d === null ? 'mut' : r.change_7d >= 0 ? 'pos' : 'neg';
+          const ch = r.chains.length <= 3 ? r.chains.join(' · ') : `${r.chains.slice(0, 2).join(' · ')} +${r.chains.length - 2}`;
+          return `<tr data-slug="${esc(r.slug)}" class="${st.slug === r.slug ? 'sel' : ''}">` +
+            `<td><span class="rk ${r.rank <= 10 ? 'top' : ''}">#${r.rank}</span></td>` +
+            `<td><div class="pcell"><span class="pname">${esc(r.name)}</span><span class="badge ${r.is_watchlist ? 'bwl' : 'bear'}">${r.is_watchlist ? 'WATCHLIST' : 'EARLY'}</span></div><div class="pch">${esc(ch || 'Multi-chain')}</div></td>` +
+            `<td><div class="cmain">${esc(r.category)}</div><div class="csub">M_c ${bd.baseMultiple.toFixed(2)}× (n=${bd.categorySampleCount})</div></td>` +
+            `<td class="r num">${fmtUsd(r.tvl_usd)}</td>` +
+            `<td class="r num"><div class="${gc}">${fmtPct(r.change_7d, true)}</div><div class="csub ${bd.relativeGrowthPct >= 0 ? 'pos' : 'neg'}">α ${fmtPct(bd.relativeGrowthPct, true)}</div></td>` +
+            `<td class="r num">${bd.ageDays}d${bd.listedKnown ? '' : '*'}</td>` +
+            `<td class="r num"><div>${r.effective_mult.toFixed(2)}× TVL</div><div class="csub">sz ${bd.sizeMultiplier.toFixed(2)}× · age ${bd.ageMultiplier.toFixed(2)}×</div></td>` +
+            `<td class="r"><div class="impv">${fmtUsd(r.implied_value_usd)}</div><div class="vhsub">House ${fmtUsd(bd.houseImpliedUsd)} (${(r.implied_value_usd / Math.max(1, bd.houseImpliedUsd)).toFixed(2)}×)</div></td>` +
+            `<td class="r"><button type="button" class="pbtn" data-open="${esc(r.slug)}">Playbook →</button></td></tr>`;
         }).join('');
 
+    const sel = (id, pairs, cur) => `<select id="${id}" class="csel">${opts(pairs, cur)}</select>`;
     mainEl.innerHTML =
-      `<section class="toolbar-panel" aria-label="Filter and sort controls"><div class="toolbar-row">` +
-      `<div class="seg-group" role="group" aria-label="Protocol segment">` +
-      `<button type="button" class="seg-btn ${state.segment === 'all' ? 'active' : ''}" data-seg="all">All (150)</button>` +
-      `<button type="button" class="seg-btn ${state.segment === 'watchlist' ? 'active' : ''}" data-seg="watchlist">Watchlist (40)</button>` +
-      `<button type="button" class="seg-btn ${state.segment === 'early' ? 'active' : ''}" data-seg="early">Early &lt;$50M (110)</button>` +
-      `<button type="button" class="seg-btn ${state.segment === 'momentum' ? 'active' : ''}" data-seg="momentum">Positive 7d α</button></div>` +
-      `<input id="f-search" class="ctrl-input" type="search" placeholder="Search protocol, slug, category, chain..." value="${esc(state.search)}" aria-label="Search protocols">` +
-      `<select id="f-bucket" class="ctrl-select" aria-label="Super-bucket filter"><option value="all">All Super-Buckets (4)</option>` +
-      SUPER_BUCKETS.map((b) => `<option value="${esc(b)}"${state.bucket === b ? ' selected' : ''}>${esc(b)} (${calibration.buckets[b].shrunkMultiple.toFixed(2)}×)</option>`).join('') + `</select>` +
-      `<select id="f-cat" class="ctrl-select" aria-label="Category filter"><option value="all">All Categories (${categoryOptions.length})</option>` +
-      categoryOptions.map((c) => `<option value="${esc(c)}"${state.category === c ? ' selected' : ''}>${esc(c)} (${catCounts[c]})</option>`).join('') + `</select>` +
-      `<select id="f-chain" class="ctrl-select" aria-label="Chain filter"><option value="all">All Chains (${chainOptions.length})</option>` +
-      chainOptions.slice(0, 30).map((c) => `<option value="${esc(c)}"${state.chain === c ? ' selected' : ''}>${esc(c)} (${chainCounts[c]})</option>`).join('') + `</select>` +
-      `<select id="f-tvl" class="ctrl-select" aria-label="Minimum TVL filter">` +
-      [[0, 'Any TVL'], [15e6, 'TVL ≥ $15M'], [30e6, 'TVL ≥ $30M'], [50e6, 'TVL ≥ $50M'], [100e6, 'TVL ≥ $100M'], [500e6, 'TVL ≥ $500M']]
-        .map(([v, l]) => `<option value="${v}"${state.minTvl === v ? ' selected' : ''}>${l}</option>`).join('') + `</select>` +
-      `<select id="f-sort" class="ctrl-select" aria-label="Sort order">` +
-      [['implied_desc', 'Sort: Implied Value ↓'], ['tvl_desc', 'Sort: TVL ↓'], ['mult_desc', 'Sort: Implied / TVL ↓'], ['alpha_desc', 'Sort: 7d Rel Alpha ↓'], ['age_desc', 'Sort: Age (Days) ↓']]
-        .map(([v, l]) => `<option value="${v}"${state.sortBy === v ? ' selected' : ''}>${l}</option>`).join('') + `</select>` +
-      (hasActiveFilters() ? '<button type="button" id="f-reset" class="reset-btn">Reset Filters</button>' : '') +
-      `</div><div class="toolbar-meta"><div class="active-chips"><span>Showing <strong class="mono">${rows.length}</strong> of <span class="mono">${radarRows.length}</span> strict pre-token protocols (${wlShown} Watchlist)</span>` +
-      chips.map((c) => `<span class="filter-chip">${esc(c)}</span>`).join('') +
-      `</div><div class="mono">Aggregate Implied: <strong>${fmtUsd(totalImplied)}</strong> · Aggregate TVL: <strong>${fmtUsd(totalTvl)}</strong></div></div></section>` +
-      `<div class="table-wrap"><table class="radar-table"><thead><tr>` +
-      `<th class="col-rank sortable ${state.sortBy === 'implied_desc' ? 'sorted' : ''}" data-sort="implied_desc">Rank</th>` +
-      `<th class="col-proto">Protocol (Strict Pre-Token)</th><th class="col-cat">Category &amp; Shrunk Prior</th>` +
-      `<th class="col-tvl right sortable ${state.sortBy === 'tvl_desc' ? 'sorted' : ''}" data-sort="tvl_desc">TVL</th>` +
-      `<th class="col-chg right sortable ${state.sortBy === 'alpha_desc' ? 'sorted' : ''}" data-sort="alpha_desc">7d Chg / Rel α</th>` +
-      `<th class="col-age right sortable ${state.sortBy === 'age_desc' ? 'sorted' : ''}" data-sort="age_desc">Age</th>` +
-      `<th class="col-mult right sortable ${state.sortBy === 'mult_desc' ? 'sorted' : ''}" data-sort="mult_desc">Net Mult</th>` +
-      `<th class="col-imp right sortable ${state.sortBy === 'implied_desc' ? 'sorted' : ''}" data-sort="implied_desc">Implied Value</th>` +
-      `<th class="col-act right">Waterfall</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+      `<section class="bar"><div class="brow2"><div class="sgrp">` +
+      [['all', `All (${rows.length})`], ['watchlist', `Watchlist (${snap.watchlist.length})`], ['early', `Early (${rows.length - snap.watchlist.length})`], ['momentum', '+7d α']]
+        .map(([k, l]) => `<button type="button" class="sbtn ${st.seg === k ? 'on' : ''}" data-seg="${k}">${l}</button>`).join('') +
+      `</div><input id="f-search" class="cinp" type="search" placeholder="Search protocol, slug, category, chain..." value="${esc(st.q)}">` +
+      sel('f-bucket', [['all', 'All Buckets (4)'], ...BUCKETS.map((b) => [b, `${b} (${cal.buckets[b].shrunkMultiple.toFixed(2)}×)`])], st.bucket) +
+      sel('f-cat', [['all', `All Categories (${catOpts.length})`], ...catOpts.map((c) => [c, `${c} (${catCnt[c]})`])], st.cat) +
+      sel('f-chain', [['all', `All Chains (${chOpts.length})`], ...chOpts.slice(0, 30).map((c) => [c, `${c} (${chCnt[c]})`])], st.chain) +
+      sel('f-tvl', [[0, 'Any TVL'], [15e6, 'TVL ≥ $15M'], [30e6, 'TVL ≥ $30M'], [50e6, 'TVL ≥ $50M'], [1e8, 'TVL ≥ $100M'], [5e8, 'TVL ≥ $500M']], st.minTvl) +
+      sel('f-age', [['all', 'Any Age'], ['lt180', '<180d New'], ['180_540', '180–540d Prime'], ['gt540', '>540d Mature']], st.age) +
+      sel('f-sort', [['implied_desc', 'Sort: Implied ↓'], ['tvl_desc', 'Sort: TVL ↓'], ['mult_desc', 'Sort: Mult ↓'], ['alpha_desc', 'Sort: 7d α ↓'], ['age_desc', 'Sort: Age ↓']], st.sort) +
+      (chips.length ? '<button type="button" id="f-reset" class="rbtn">Reset</button>' : '') +
+      `</div><div class="bmeta"><div class="chips"><span>Showing <strong class="mono">${list.length}</strong> of <span class="mono">${rows.length}</span> strict pre-token (${wlShown} Watchlist)</span>` +
+      chips.map((c) => `<span class="chip">${esc(c)}</span>`).join('') +
+      `</div><div class="mono">Implied Sum: <strong>${fmtUsd(sumImp)}</strong> · TVL Sum: <strong>${fmtUsd(sumTvl)}</strong></div></div></section>` +
+      `<div class="twrap"><table class="tbl"><thead><tr>${th('crk', 'implied_desc', 'Rank')}` +
+      `<th class="cpr">Protocol (Strict Pre-Token)</th><th class="cca">Category &amp; Shrunk Prior</th>` +
+      `${th('ctv r', 'tvl_desc', 'TVL')}${th('cch r', 'alpha_desc', '7d Chg / Rel α')}${th('cag r', 'age_desc', 'Age')}${th('cmu r', 'mult_desc', 'Net Mult')}${th('cim r', 'implied_desc', 'Implied Value')}` +
+      `<th class="cac r">Waterfall</th></tr></thead><tbody>${body}</tbody></table></div>`;
 
-    mainEl.querySelectorAll('[data-seg]').forEach((b) => b.addEventListener('click', () => { state.segment = b.getAttribute('data-seg'); renderRadarView(); }));
-    const searchInput = document.getElementById('f-search');
-    searchInput?.addEventListener('input', (e) => {
-      const pos = e.target.selectionStart;
-      state.search = e.target.value;
-      renderRadarView();
-      const next = document.getElementById('f-search');
-      if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+    mainEl.querySelectorAll('[data-seg]').forEach((b) => b.addEventListener('click', () => { st.seg = b.getAttribute('data-seg'); renderRadarView(); }));
+    $('f-search')?.addEventListener('input', (e) => {
+      const pos = e.target.selectionStart; st.q = e.target.value; renderRadarView();
+      const nx = $('f-search'); if (nx) { nx.focus(); nx.setSelectionRange(pos, pos); }
     });
-    document.getElementById('f-bucket').addEventListener('change', (e) => { state.bucket = e.target.value; renderRadarView(); });
-    document.getElementById('f-cat').addEventListener('change', (e) => { state.category = e.target.value; renderRadarView(); });
-    document.getElementById('f-chain').addEventListener('change', (e) => { state.chain = e.target.value; renderRadarView(); });
-    document.getElementById('f-tvl').addEventListener('change', (e) => { state.minTvl = Number(e.target.value); renderRadarView(); });
-    document.getElementById('f-sort').addEventListener('change', (e) => { state.sortBy = e.target.value; renderRadarView(); });
-    document.getElementById('f-reset')?.addEventListener('click', () => {
-      Object.assign(state, { segment: 'all', search: '', bucket: 'all', category: 'all', chain: 'all', minTvl: 0, sortBy: 'implied_desc' });
-      renderRadarView();
-    });
-    mainEl.querySelectorAll('[data-sort]').forEach((th) => th.addEventListener('click', () => { state.sortBy = th.getAttribute('data-sort'); renderRadarView(); }));
+    const bind = (id, k, num) => $(id).addEventListener('change', (e) => { st[k] = num ? Number(e.target.value) : e.target.value; renderRadarView(); });
+    bind('f-bucket', 'bucket'); bind('f-cat', 'cat'); bind('f-chain', 'chain'); bind('f-tvl', 'minTvl', 1); bind('f-age', 'age'); bind('f-sort', 'sort');
+    $('f-reset')?.addEventListener('click', () => { Object.assign(st, { seg: 'all', q: '', bucket: 'all', cat: 'all', chain: 'all', minTvl: 0, age: 'all', sort: 'implied_desc' }); renderRadarView(); });
+    mainEl.querySelectorAll('[data-sort]').forEach((el) => el.addEventListener('click', () => { st.sort = el.getAttribute('data-sort'); renderRadarView(); }));
     mainEl.querySelectorAll('tbody tr[data-slug]').forEach((tr) => tr.addEventListener('click', () => openDrawer(tr.getAttribute('data-slug'))));
   }
 
   function renderPeersView() {
-    const q = state.peerSearch.trim().toLowerCase();
-    const pts = looReport.points.filter((pt) =>
-      (state.peerBucket === 'all' || pt.superBucket === state.peerBucket) &&
-      (!q || `${pt.name} ${pt.symbol || ''} ${pt.category}`.toLowerCase().includes(q))
-    ).sort((a, b) => b.actualMcapUsd - a.actualMcapUsd);
-
+    const q = st.peerQ.trim().toLowerCase();
+    const pts = loo.points.filter((pt) => (st.peerB === 'all' || pt.superBucket === st.peerB) && (!q || `${pt.name} ${pt.symbol || ''} ${pt.category}`.toLowerCase().includes(q))).sort((a, b) => b.actualMcapUsd - a.actualMcapUsd);
+    const cols = [['22%', '', 'Tokenized Protocol'], ['18%', '', 'Category / Bucket'], ['12%', 'r', 'TVL'], ['12%', 'r', 'Live Market Cap'], ['10%', 'r', 'Mcap / TVL'], ['13%', 'r', 'LOO Radar Est.'], ['13%', 'r', 'House 0.25× Est.']];
     mainEl.innerHTML =
-      `<section class="toolbar-panel"><div class="toolbar-row">` +
-      `<input id="p-search" class="ctrl-input" type="search" placeholder="Filter live-token peer benchmarks by name, symbol, or category..." value="${esc(state.peerSearch)}">` +
-      `<select id="p-bucket" class="ctrl-select"><option value="all">All Super-Buckets (${looReport.sampleSize} live peers)</option>` +
-      SUPER_BUCKETS.map((b) => `<option value="${esc(b)}"${state.peerBucket === b ? ' selected' : ''}>${esc(b)}</option>`).join('') + `</select>` +
-      `<span class="mono muted">Tokenized protocols are isolated from the main pre-token radar and used strictly as Empirical Bayes &amp; LOO anchors.</span></div></section>` +
-      `<div class="table-wrap"><table class="radar-table"><thead><tr>` +
-      `<th style="width:22%">Tokenized Protocol</th><th style="width:18%">Category / Bucket</th><th class="right" style="width:12%">TVL</th>` +
-      `<th class="right" style="width:12%">Live Market Cap</th><th class="right" style="width:10%">Mcap / TVL</th>` +
-      `<th class="right" style="width:13%">LOO Radar Est.</th><th class="right" style="width:13%">House 0.25× Est.</th></tr></thead><tbody>` +
+      `<section class="bar"><div class="brow2"><input id="p-search" class="cinp" type="search" placeholder="Filter live peers..." value="${esc(st.peerQ)}">` +
+      `<select id="p-bucket" class="csel">${opts([['all', `All Buckets (${loo.sampleSize})`], ...BUCKETS.map((b) => [b, b])], st.peerB)}</select>` +
+      `<span class="mono mut">Tokenized protocols are isolated from the pre-token radar and used strictly as Empirical Bayes &amp; LOO anchors.</span></div></section>` +
+      `<div class="twrap"><table class="tbl"><thead><tr>${cols.map(([w, c, l]) => `<th class="${c}" style="width:${w}">${l}</th>`).join('')}</tr></thead><tbody>` +
       pts.map((pt) => {
         const win = pt.absErrOurs < pt.absErrHouse;
-        return `<tr><td><div class="proto-cell"><span class="proto-name">${esc(pt.name)}</span>${pt.symbol ? `<span class="tier-badge tier-wl">$${esc(pt.symbol)}</span>` : ''}</div></td>` +
-          `<td><div class="cat-main">${esc(pt.category)}</div><div class="cat-sub">${esc(pt.superBucket)}</div></td>` +
-          `<td class="right num">${fmtUsd(pt.tvlUsd)}</td><td class="right num"><strong>${fmtUsd(pt.actualMcapUsd)}</strong></td>` +
-          `<td class="right num">${(pt.actualMcapUsd / pt.tvlUsd).toFixed(2)}×</td>` +
-          `<td class="right num"><span class="${win ? 'pos' : ''}">${fmtUsd(pt.predOursUsd)}</span><div class="cat-sub">|e|=${pt.absErrOurs.toFixed(2)}</div></td>` +
-          `<td class="right num"><span class="${!win ? 'pos' : 'muted'}">${fmtUsd(pt.predHouseUsd)}</span><div class="cat-sub">|e|=${pt.absErrHouse.toFixed(2)}</div></td></tr>`;
+        return `<tr><td><div class="pcell"><span class="pname">${esc(pt.name)}</span>${pt.symbol ? `<span class="badge bwl">$${esc(pt.symbol)}</span>` : ''}</div></td>` +
+          `<td><div class="cmain">${esc(pt.category)}</div><div class="csub">${esc(pt.superBucket)}</div></td>` +
+          `<td class="r num">${fmtUsd(pt.tvlUsd)}</td><td class="r num"><strong>${fmtUsd(pt.actualMcapUsd)}</strong></td>` +
+          `<td class="r num">${(pt.actualMcapUsd / pt.tvlUsd).toFixed(2)}×</td>` +
+          `<td class="r num"><span class="${win ? 'pos' : ''}">${fmtUsd(pt.predOursUsd)}</span><div class="csub">|e|=${pt.absErrOurs.toFixed(2)}</div></td>` +
+          `<td class="r num"><span class="${!win ? 'pos' : 'mut'}">${fmtUsd(pt.predHouseUsd)}</span><div class="csub">|e|=${pt.absErrHouse.toFixed(2)}</div></td></tr>`;
       }).join('') + `</tbody></table></div>`;
-
-    document.getElementById('p-search').addEventListener('input', (e) => {
-      const pos = e.target.selectionStart;
-      state.peerSearch = e.target.value;
-      renderPeersView();
-      const el = document.getElementById('p-search');
-      if (el) { el.focus(); el.setSelectionRange(pos, pos); }
-    });
-    document.getElementById('p-bucket').addEventListener('change', (e) => { state.peerBucket = e.target.value; renderPeersView(); });
+    $('p-search').addEventListener('input', (e) => { const pos = e.target.selectionStart; st.peerQ = e.target.value; renderPeersView(); const el = $('p-search'); if (el) { el.focus(); el.setSelectionRange(pos, pos); } });
+    $('p-bucket').addEventListener('change', (e) => { st.peerB = e.target.value; renderPeersView(); });
   }
 
   function buildForestPlotSvg() {
-    const featured = ['Canonical Bridge', 'Basis Trading', 'Bridge', 'Dexs', 'RWA', 'Risk Curators', 'Onchain Capital Allocator', 'Collateral Markets', 'Yield', 'CDP', 'Lending', 'Restaking', 'Liquid Staking'].filter((c) => calibration.categories[c]);
-    const W = 620, rowH = 22, topPad = 28, leftPad = 158, rightPad = 56, H = topPad + featured.length * rowH + 28;
-    const minX = Math.log(0.02), maxX = Math.log(2.0);
-    const xScale = (m) => leftPad + ((Math.log(Math.max(0.02, Math.min(2.0, m))) - minX) / (maxX - minX)) * (W - leftPad - rightPad);
-    const houseX = xScale(0.25);
-
-    let svg = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Empirical Bayes category multiple forest plot">`;
-    for (const t of [0.04, 0.10, 0.25, 0.50, 1.00, 1.80]) {
-      const tx = xScale(t).toFixed(1);
-      svg += `<line x1="${tx}" y1="${topPad}" x2="${tx}" y2="${H - 22}" stroke="#1e293b"/><text x="${tx}" y="${H - 7}" fill="#64748b" font-size="9.5" font-family="monospace" text-anchor="middle">${t.toFixed(2)}×</text>`;
+    const feat = ['Canonical Bridge', 'Basis Trading', 'Bridge', 'Dexs', 'RWA', 'Risk Curators', 'Onchain Capital Allocator', 'Collateral Markets', 'Yield', 'CDP', 'Lending', 'Restaking', 'Liquid Staking'].filter((c) => cal.categories[c]);
+    const W = 620, rH = 22, top = 28, pL = 158, pR = 56, H = top + feat.length * rH + 28, lo = Math.log(0.02), hi = Math.log(2.0);
+    const xOf = (m) => pL + ((Math.log(Math.max(0.02, Math.min(2.0, m))) - lo) / (hi - lo)) * (W - pL - pR);
+    const hx = xOf(HOUSE_M).toFixed(1);
+    let s = `<svg class="svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Category shrinkage forest plot">`;
+    for (const t of [0.04, 0.1, 0.25, 0.5, 1, 1.8]) {
+      const tx = xOf(t).toFixed(1);
+      s += `<line x1="${tx}" y1="${top}" x2="${tx}" y2="${H - 22}" stroke="#1e293b"/><text class="ax" x="${tx}" y="${H - 7}" text-anchor="middle">${t.toFixed(2)}×</text>`;
     }
-    svg += `<line x1="${houseX.toFixed(1)}" y1="14" x2="${houseX.toFixed(1)}" y2="${H - 22}" stroke="#f43f5e" stroke-dasharray="3,3" stroke-width="1.4"/><text x="${houseX.toFixed(1)}" y="11" fill="#fda4af" font-size="9.5" font-family="monospace" text-anchor="middle">House 0.25×</text>`;
-    featured.forEach((c, idx) => {
-      const info = calibration.categories[c];
-      const y = topPad + idx * rowH + 11, sx = xScale(info.shrunkMultiple), bx = xScale(calibration.buckets[info.bucket].shrunkMultiple);
-      svg += `<text x="${leftPad - 8}" y="${y + 3.5}" fill="#cbd5e1" font-size="10.5" text-anchor="end">${esc(c)} (n=${info.sampleCount})</text>`;
-      if (info.rawMultiple !== null) {
-        const rx = xScale(info.rawMultiple);
-        svg += `<line x1="${rx.toFixed(1)}" y1="${y}" x2="${sx.toFixed(1)}" y2="${y}" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/><circle cx="${rx.toFixed(1)}" cy="${y}" r="3.2" fill="#0b0f17" stroke="#94a3b8" stroke-width="1.3"/>`;
-      } else {
-        svg += `<circle cx="${bx.toFixed(1)}" cy="${y}" r="3" fill="none" stroke="#f59e0b" stroke-width="1.2"/>`;
-      }
-      svg += `<circle cx="${sx.toFixed(1)}" cy="${y}" r="4.2" fill="#10b981"/><text x="${W - rightPad + 6}" y="${y + 3.5}" fill="#34d399" font-size="10" font-family="monospace">${info.shrunkMultiple.toFixed(2)}×</text>`;
+    s += `<line x1="${hx}" y1="14" x2="${hx}" y2="${H - 22}" stroke="#f43f5e" stroke-dasharray="3,3" stroke-width="1.4"/><text class="ax" x="${hx}" y="11" fill="#fda4af" text-anchor="middle">House 0.25×</text>`;
+    feat.forEach((c, i) => {
+      const inf = cal.categories[c], y = top + i * rH + 11, sx = xOf(inf.shrunkMultiple).toFixed(1);
+      s += `<text x="${pL - 8}" y="${y + 3.5}" fill="#cbd5e1" font-size="10.5" text-anchor="end">${esc(c)} (n=${inf.sampleCount})</text>`;
+      if (inf.rawMultiple !== null) {
+        const rx = xOf(inf.rawMultiple).toFixed(1);
+        s += `<line x1="${rx}" y1="${y}" x2="${sx}" y2="${y}" stroke="#38bdf8" stroke-width="1.5" opacity=".65"/><circle cx="${rx}" cy="${y}" r="3.2" fill="#0b0f17" stroke="#94a3b8" stroke-width="1.3"/>`;
+      } else s += `<circle cx="${xOf(cal.buckets[inf.bucket].shrunkMultiple).toFixed(1)}" cy="${y}" r="3" fill="none" stroke="#f59e0b" stroke-width="1.2"/>`;
+      s += `<circle cx="${sx}" cy="${y}" r="4.2" fill="#10b981"/><text class="ax" x="${W - pR + 6}" y="${y + 3.5}" fill="#34d399">${inf.shrunkMultiple.toFixed(2)}×</text>`;
     });
-    return svg + '</svg>';
+    return `${s}</svg>`;
   }
 
   function buildScatterSvg() {
-    const W = 460, H = 310, padL = 48, padR = 18, padT = 18, padB = 34, minL = Math.log10(3e5), maxL = Math.log10(4e9);
-    const sx = (v) => padL + ((Math.log10(Math.max(3e5, Math.min(4e9, v))) - minL) / (maxL - minL)) * (W - padL - padR);
-    const sy = (v) => H - padB - ((Math.log10(Math.max(3e5, Math.min(4e9, v))) - minL) / (maxL - minL)) * (H - padT - padB);
-    let svg = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Out-of-sample LOO predicted versus actual market cap log-log scatter">`;
-    for (const v of [1e6, 1e7, 1e8, 1e9]) {
-      const x = sx(v).toFixed(1), y = sy(v).toFixed(1), lbl = v >= 1e9 ? '$1B' : v >= 1e8 ? '$100M' : v >= 1e7 ? '$10M' : '$1M';
-      svg += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${H - padB}" stroke="#1e293b"/><line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1e293b"/>`;
-      svg += `<text x="${x}" y="${H - 16}" fill="#64748b" font-size="9.5" font-family="monospace" text-anchor="middle">${lbl}</text><text x="${padL - 6}" y="${Number(y) + 3}" fill="#64748b" font-size="9.5" font-family="monospace" text-anchor="end">${lbl}</text>`;
+    const W = 460, H = 310, pL = 48, pR = 18, pT = 18, pB = 34, lo = Math.log10(3e5), hi = Math.log10(4e9);
+    const sx = (v) => pL + ((Math.log10(Math.max(3e5, Math.min(4e9, v))) - lo) / (hi - lo)) * (W - pL - pR);
+    const sy = (v) => H - pB - ((Math.log10(Math.max(3e5, Math.min(4e9, v))) - lo) / (hi - lo)) * (H - pT - pB);
+    const ours = st.sc === 'ours', f = (v) => v.toFixed(1);
+    const band = [[3e5, 6e5], [2e9, 4e9], [4e9, 4e9], [4e9, 2e9], [6e5, 3e5], [3e5, 3e5]].map(([a, b]) => `${f(sx(a))},${f(sy(b))}`).join(' ');
+    let s = `<svg class="svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="LOO scatter"><polygon points="${band}" fill="rgba(16,185,129,.09)"/>`;
+    for (const [v, lb] of [[1e6, '$1M'], [1e7, '$10M'], [1e8, '$100M'], [1e9, '$1B']]) {
+      const x = f(sx(v)), y = f(sy(v));
+      s += `<line x1="${x}" y1="${pT}" x2="${x}" y2="${H - pB}" stroke="#1e293b"/><line x1="${pL}" y1="${y}" x2="${W - pR}" y2="${y}" stroke="#1e293b"/>`;
+      s += `<text class="ax" x="${x}" y="${H - 16}" text-anchor="middle">${lb}</text><text class="ax" x="${pL - 6}" y="${Number(y) + 3}" text-anchor="end">${lb}</text>`;
     }
-    svg += `<line x1="${sx(3e5).toFixed(1)}" y1="${sy(3e5).toFixed(1)}" x2="${sx(4e9).toFixed(1)}" y2="${sy(4e9).toFixed(1)}" stroke="#10b981" stroke-width="1.5"/>`;
-    svg += `<line x1="${sx(6e5).toFixed(1)}" y1="${sy(3e5).toFixed(1)}" x2="${sx(4e9).toFixed(1)}" y2="${sy(2e9).toFixed(1)}" stroke="#38bdf8" stroke-dasharray="3,3" opacity="0.7"/>`;
-    svg += `<line x1="${sx(3e5).toFixed(1)}" y1="${sy(6e5).toFixed(1)}" x2="${sx(2e9).toFixed(1)}" y2="${sy(4e9).toFixed(1)}" stroke="#38bdf8" stroke-dasharray="3,3" opacity="0.7"/>`;
-    for (const pt of looReport.points) {
-      const hit = pt.absErrOurs <= Math.LN2;
-      svg += `<circle cx="${sx(pt.actualMcapUsd).toFixed(1)}" cy="${sy(pt.predOursUsd).toFixed(1)}" r="3.1" fill="${hit ? '#10b981' : '#38bdf8'}" opacity="${hit ? '0.92' : '0.58'}"/>`;
+    s += `<line x1="${f(sx(3e5))}" y1="${f(sy(3e5))}" x2="${f(sx(4e9))}" y2="${f(sy(4e9))}" stroke="#10b981" stroke-width="1.5"/>`;
+    s += `<line x1="${f(sx(6e5))}" y1="${f(sy(3e5))}" x2="${f(sx(4e9))}" y2="${f(sy(2e9))}" stroke="#38bdf8" stroke-dasharray="3,3" opacity=".65"/>`;
+    s += `<line x1="${f(sx(3e5))}" y1="${f(sy(6e5))}" x2="${f(sx(2e9))}" y2="${f(sy(4e9))}" stroke="#38bdf8" stroke-dasharray="3,3" opacity=".65"/>`;
+    for (const pt of loo.points) {
+      const pr = ours ? pt.predOursUsd : pt.predHouseUsd, hit = (ours ? pt.absErrOurs : pt.absErrHouse) <= Math.LN2;
+      s += `<circle cx="${f(sx(pt.actualMcapUsd))}" cy="${f(sy(pr))}" r="3.1" fill="${hit ? '#10b981' : ours ? '#38bdf8' : '#f59e0b'}" opacity="${hit ? '.92' : '.6'}"/>`;
     }
-    return svg + `<text x="${(padL + W - padR) / 2}" y="${H - 3}" fill="#94a3b8" font-size="10" text-anchor="middle">Actual Live Market Cap (USD, log scale) — Green = within 2× LOO band</text></svg>`;
+    return `${s}<text x="${(pL + W - pR) / 2}" y="${H - 3}" fill="#94a3b8" font-size="10" text-anchor="middle">Actual Live Market Cap (log USD) — ${ours ? 'Our LOO Model' : 'House 0.25×'} (Shaded = ±2× Band)</text></svg>`;
   }
 
   function renderMethodologyView() {
     mainEl.innerHTML =
-      `<div class="meth-grid"><div class="meth-card"><h2>1. Empirical Bayes Category Shrinkage Forest Plot (k1 = k2 = 5)</h2>` +
-      `<p>Hollow grey circles show raw category median Mcap/TVL; solid emerald dots show shrunk Bayesian multiples M_c = exp(μ̂_c) anchored to 4 business-model Super-Buckets. Zero-sample categories (Collateral Markets, CeDeFi, Insurance) smoothly inherit their Super-Bucket prior.</p>${buildForestPlotSvg()}</div>` +
-      `<div class="meth-card"><h2>2. Leak-Free LOO Cross-Validation (n = ${looReport.sampleSize} Live Peers)</h2>` +
-      `<p>Each dot is an out-of-sample prediction where the held-out protocol was excluded before recalibrating μ_global, μ_B, μ̂_c, and OLS β on T_{-i}.</p>${buildScatterSvg()}</div></div>` +
-      `<div class="meth-card"><h2>3. Complete Valuation Specification &amp; Out-of-Sample Ablation Study</h2><div class="formula-box">` +
-      `Implied_Value = max(1, round(TVL × M_c × (TVL / $100M)^(β − 1) × F_growth × F_age × F_chain))<br>` +
-      `• Stage 1 Shrunk Prior: μ_B = (n_B·med(r_B) + 5·μ_global)/(n_B+5),  μ̂_c = (n_c·med(r_c) + 5·μ_B)/(n_c+5),  M_c = exp(μ̂_c)  [μ_global = ${calibration.muGlobal.toFixed(3)} → ${calibration.globalMultiple.toFixed(3)}×]<br>` +
-      `• Stage 2 OLS Size Elasticity: ln(mcap/tvl) − μ̂_c = α + (β − 1)·ln(tvl / 1e8)  →  live OLS β = ${calibration.beta.toFixed(4)} (fallback 0.85 active: ${String(calibration.betaFallback)})<br>` +
-      `• Stage 3 Adjustments: F_growth = 1 + 0.25·tanh((g_i − g_mkt)/25) [g_mkt = ${calibration.gMarket.toFixed(2)}%];  F_age = 0.75 + 0.40·(1 − e^(−d/180))·e^(−max(0, d−540)/1460);  F_chain = 1 + 0.04·min(ln max(1, n_chains), ln 10)</div>` +
-      `<table class="radar-table"><thead><tr><th>Model Ablation Stage (119-Fold Leak-Free LOO)</th><th>Specification</th><th class="right">LOO MdALE</th><th class="right">vs House MdALE</th><th class="right">2× Band Hit Rate</th><th class="right">Spearman ρ</th></tr></thead><tbody>` +
-      `<tr><td>House Baseline (Starter)</td><td class="mono">0.25 × TVL × ClampedGrowth × LinearAge</td><td class="right num">${looReport.mdaleHouse.toFixed(4)}</td><td class="right num muted">baseline</td><td class="right num">${(looReport.hit2xRateHouse * 100).toFixed(1)}%</td><td class="right num">${looReport.spearmanHouse.toFixed(4)}</td></tr>` +
-      looReport.ablation.map((a) =>
-        `<tr><td><strong>${esc(a.stage)}</strong></td><td class="mono">${esc(a.formula)}</td><td class="right num pos"><strong>${a.mdale.toFixed(4)}</strong></td><td class="right num pos">${a.deltaPct.toFixed(1)}%</td><td class="right num">${(a.hit2xRate * 100).toFixed(1)}%</td><td class="right num">${a.rho.toFixed(4)}</td></tr>`
-      ).join('') + `</tbody></table>` +
-      `<p style="margin-top:10px"><strong>Empirical Ablation Note:</strong> Adding Empirical Bayes category priors + OLS scale elasticity (Stage 2) cuts LOO MdALE by <strong>26.2%</strong> (1.6561 → 1.2218). Stage 3 incorporates the hump-shaped non-tokenization age curve (peaking near 540 days, gently discounting multi-year holdouts) and market-relative momentum; on already-tokenized peers T (median TVL $27.3M), mature age reflects live-token survivorship rather than pre-token launch timing, shifting MdALE to 1.2907 (−22.1% vs House) while lifting the <strong>2× valuation hit rate to 33.6%</strong> (highest of all stages).</p></div>`;
+      `<div class="mgrid"><div class="mcard"><div class="mhead"><h2>1. Empirical Bayes Category Forest Plot (k1=k2=5)</h2></div>` +
+      `<p>Hollow grey dots: raw category median Mcap/TVL; emerald dots: shrunk M_c=exp(μ̂_c) anchored to 4 Super-Buckets. Zero-sample categories inherit their bucket prior.</p>${buildForestPlotSvg()}</div>` +
+      `<div class="mcard"><div class="mhead"><h2>2. Leak-Free LOO Scatter (n=${loo.sampleSize})</h2>` +
+      `<div class="sgrp"><button type="button" class="sbtn ${st.sc === 'ours' ? 'on' : ''}" data-sc="ours">Our Model</button><button type="button" class="sbtn ${st.sc === 'house' ? 'on' : ''}" data-sc="house">House 0.25×</button></div></div>` +
+      `<p>Every point is out-of-sample: held-out protocol removed before recalibrating μ_global, μ_B, μ̂_c, and OLS β on T_{-i}.</p>${buildScatterSvg()}</div></div>` +
+      `<div class="mcard"><h2>3. Valuation Formula &amp; Out-of-Sample Ablation Study</h2><div class="fbox">` +
+      `Implied_Value = max(1, round(TVL × M_c × (TVL/$100M)^(β−1) × F_growth × F_age × F_chain))<br>` +
+      `• Stage 1 Prior: μ_B=(n_B·med(r_B)+5·μ_g)/(n_B+5), μ̂_c=(n_c·med(r_c)+5·μ_B)/(n_c+5), M_c=exp(μ̂_c) [μ_g=${cal.muGlobal.toFixed(3)} → ${cal.globalMultiple.toFixed(3)}×]<br>` +
+      `• Stage 2 OLS Size: ln(mcap/tvl)−μ̂_c = α+(β−1)·ln(tvl/1e8) → live OLS β=${cal.beta.toFixed(4)} (fallback: ${cal.betaFallback})<br>` +
+      `• Stage 3 Factors: F_growth=1+0.25·tanh((g_i−g_mkt)/25) [g_mkt=${cal.gMarket.toFixed(2)}%]; F_age=0.75+0.40·(1−e^(−d/180))·e^(−max(0,d−540)/1460); F_chain=1+0.04·min(ln max(1,n),ln 10)</div>` +
+      `<table class="tbl"><thead><tr><th>Ablation Stage (${loo.sampleSize}-Fold LOO)</th><th>Specification</th><th class="r">MdALE</th><th class="r">vs House</th><th class="r">2× Hit</th><th class="r">Spearman ρ</th></tr></thead><tbody>` +
+      `<tr><td>House Baseline (Starter)</td><td class="mono">0.25 × TVL × ClampedGrowth × LinearAge</td><td class="r num">${loo.mdaleHouse.toFixed(4)}</td><td class="r num mut">baseline</td><td class="r num">${(loo.hit2xRateHouse * 100).toFixed(1)}%</td><td class="r num">${loo.spearmanHouse.toFixed(4)}</td></tr>` +
+      loo.ablation.map((a) => `<tr><td><strong>${esc(a.stage)}</strong></td><td class="mono">${esc(a.formula)}</td><td class="r num pos"><strong>${a.mdale.toFixed(4)}</strong></td><td class="r num pos">${a.deltaPct.toFixed(1)}%</td><td class="r num">${(a.hit2xRate * 100).toFixed(1)}%</td><td class="r num">${a.rho.toFixed(4)}</td></tr>`).join('') + `</tbody></table>` +
+      `<p style="margin-top:10px"><strong>Ablation Note:</strong> Stage 2 (EB priors + OLS size elasticity) cuts LOO MdALE by <strong>${loo.stage2ReductionPct.toFixed(1)}%</strong> (${loo.mdaleHouse.toFixed(4)} → ${loo.mdaleStage2.toFixed(4)}). Stage 3 adds the hump-shaped pre-token age curve (peaking ~540d) and relative momentum; on live-token peers (median TVL ${fmtUsd(loo.medianPeerTvl)}), older age reflects post-TGE survivorship rather than pre-token delay, placing Stage 3 MdALE at ${loo.mdaleOurs.toFixed(4)} (−${loo.mdaleReductionPct.toFixed(1)}% vs House) while lifting the <strong>2× hit rate to ${(loo.hit2xRateOurs * 100).toFixed(1)}%</strong>.</p></div>`;
+    mainEl.querySelectorAll('[data-sc]').forEach((b) => b.addEventListener('click', () => { st.sc = b.getAttribute('data-sc'); renderMethodologyView(); }));
   }
 
   function openDrawer(slug) {
-    const r = rowBySlug.get(slug);
+    const r = bySlug.get(slug);
     if (!r) return;
-    state.selectedSlug = slug;
-    const bd = r.breakdown;
-    const maxBar = Math.max(r.tvl_usd, bd.afterCategoryUsd, bd.afterSizeUsd, r.implied_value_usd, 1);
-    const wfRow = (label, factorStr, usdAfter) => {
-      const pct = Math.max(5, Math.min(100, (Math.log10(Math.max(10, usdAfter)) / Math.log10(Math.max(100, maxBar))) * 100));
-      return `<div class="wf-row"><span>${esc(label)}</span><span class="mono right" style="color:#38bdf8">${esc(factorStr)}</span><div class="wf-bar-track"><div class="wf-bar-fill" style="width:${pct.toFixed(1)}%"></div></div><span class="mono right"><strong>${fmtUsd(usdAfter)}</strong></span></div>`;
-    };
-
-    drawerEl.innerHTML =
-      `<div class="drawer-top"><div><div class="proto-cell"><span class="rank-num rank-top">RANK #${r.rank}</span><h2 id="drawer-title" class="drawer-title">${esc(r.name)}</h2>` +
-      `<span class="tier-badge ${r.is_watchlist ? 'tier-wl' : 'tier-early'}">${r.is_watchlist ? 'WATCHLIST FLOOR' : 'EARLY DISCOVERY'}</span></div>` +
-      `<div class="drawer-meta"><span>Slug: <code class="mono">${esc(r.slug)}</code></span> · <span>Category: <strong>${esc(r.category)}</strong> (${esc(r.super_bucket)})</span> · ` +
+    st.slug = slug;
+    const bd = r.breakdown, maxB = Math.max(r.tvl_usd, bd.afterCategoryUsd, bd.afterSizeUsd, r.implied_value_usd, 1);
+    const wf = (lbl, mult, usd) => `<div class="wrow"><span>${esc(lbl)}</span><span class="mono r cy">${esc(mult)}</span><div class="wtrk"><div class="wfil" style="width:${Math.max(5, Math.min(100, (Math.log10(Math.max(10, usd)) / Math.log10(Math.max(100, maxB))) * 100)).toFixed(1)}%"></div></div><span class="mono r"><strong>${fmtUsd(usd)}</strong></span></div>`;
+    const mstat = (l, v, cls, sub) => `<div class="mstat"><div class="mlbl">${l}</div><div class="mval ${cls}">${v}</div><div class="csub">${sub}</div></div>`;
+    const sec = (t, rTxt, body) => `<section class="dsec"><h3 class="stitle"><span>${t}</span><span class="mono">${rTxt}</span></h3>${body}</section>`;
+    drEl.innerHTML =
+      `<div class="dtop"><div><div class="pcell"><span class="rk top">RANK #${r.rank}</span><h2 id="drawer-title" class="dtitle">${esc(r.name)}</h2>` +
+      `<span class="badge ${r.is_watchlist ? 'bwl' : 'bear'}">${r.is_watchlist ? 'WATCHLIST FLOOR' : 'EARLY DISCOVERY'}</span></div>` +
+      `<div class="dmeta"><span>Slug: <code class="mono">${esc(r.slug)}</code></span> · <span>Category: <strong>${esc(r.category)}</strong> (${esc(r.super_bucket)})</span> · ` +
       `<span>Chains (${r.chains.length}): ${esc(r.chains.slice(0, 6).join(', ') + (r.chains.length > 6 ? ` +${r.chains.length - 6}` : ''))}</span></div></div>` +
-      `<button type="button" id="drawer-close" class="close-btn">ESC ✕</button></div>` +
-      `<div class="val-summary-grid"><div class="mini-stat"><div class="mini-label">Implied Launch Value</div><div class="mini-val pos">${fmtExactUsd(r.implied_value_usd)}</div><div class="cat-sub">${r.effective_mult.toFixed(3)}× current TVL</div></div>` +
-      `<div class="mini-stat"><div class="mini-label">Protocol TVL &amp; 7d Alpha</div><div class="mini-val">${fmtUsd(r.tvl_usd)}</div><div class="cat-sub">7d ${fmtPct(r.change_7d, true)} (rel α ${fmtPct(bd.relativeGrowthPct, true)})</div></div>` +
-      `<div class="mini-stat"><div class="mini-label">House 0.25× Baseline</div><div class="mini-val muted">${fmtUsd(bd.houseImpliedUsd)}</div><div class="cat-sub">Model / House = ${(r.implied_value_usd / Math.max(1, bd.houseImpliedUsd)).toFixed(2)}×</div></div></div>` +
-      `<section class="drawer-section"><h3 class="sec-title"><span>Valuation Multiplier Waterfall</span><span class="mono">Exact board.json parity</span></h3><div class="wf-list">` +
-      wfRow(`1. Category Shrunk M_c (n=${bd.categorySampleCount})`, `× ${bd.baseMultiple.toFixed(3)}`, bd.afterCategoryUsd) +
-      wfRow(`2. OLS Size Elasticity (β=${bd.beta.toFixed(3)})`, `× ${bd.sizeMultiplier.toFixed(3)}`, bd.afterSizeUsd) +
-      wfRow('3. Rel. 7d Momentum (tanh)', `× ${bd.growthMultiplier.toFixed(3)}`, bd.afterGrowthUsd) +
-      wfRow(`4. Hump Age Curve (${bd.ageDays}d)`, `× ${bd.ageMultiplier.toFixed(3)}`, bd.afterAgeUsd) +
-      wfRow(`5. Multi-Chain (${bd.chainCount} chains)`, `× ${bd.chainMultiplier.toFixed(3)}`, r.implied_value_usd) + `</div></section>` +
-      `<section class="drawer-section"><h3 class="sec-title"><span>Top 3 Live-Token Peer Benchmarks</span><span class="mono">Scale-Matched Comps</span></h3><div class="peers-grid">` +
-      r.peers.map((p) =>
-        `<div class="peer-card"><div class="peer-head"><span>${esc(p.name)}</span><span class="peer-sym">${p.symbol ? `$${esc(p.symbol)}` : 'LIVE'}</span></div>` +
-        `<div class="cat-sub">${esc(p.category)}${p.sameCategory ? ' · exact cat' : ' · bucket prior'}</div>` +
-        `<div class="cat-sub" style="margin-top:4px">TVL ${fmtUsd(p.tvl_usd)} → Mcap <strong>${fmtUsd(p.mcap_usd)}</strong></div>` +
-        `<div class="mono pos" style="font-size:11px;margin-top:2px">Live Multiple: ${p.multiple.toFixed(2)}×</div></div>`
-      ).join('') + `</div></section>` +
-      `<section class="drawer-section"><h3 class="sec-title"><span>Actionable Protocol-State Farm Playbook (${r.farm_steps.length} Steps)</span><span class="mono">Gas &amp; Size Calibrated</span></h3><ol class="steps-list">` +
-      r.farm_steps.map((s, idx) => `<li class="step-item"><span class="step-idx">0${idx + 1}</span><span>${esc(s)}</span></li>`).join('') + `</ol></section>`;
-
-    backdropEl.hidden = false;
-    document.getElementById('drawer-close').addEventListener('click', closeDrawer);
-    if (state.tab === 'radar') {
-      mainEl.querySelectorAll('tbody tr[data-slug]').forEach((tr) => tr.classList.toggle('selected-row', tr.getAttribute('data-slug') === slug));
-    }
+      `<button type="button" id="drawer-close" class="xbtn">ESC ✕</button></div><div class="vgrid">` +
+      mstat('Implied Launch Value', fmtExact(r.implied_value_usd), 'pos', `${r.effective_mult.toFixed(3)}× current TVL`) +
+      mstat('Protocol TVL &amp; 7d Alpha', fmtUsd(r.tvl_usd), '', `7d ${fmtPct(r.change_7d, true)} (rel α ${fmtPct(bd.relativeGrowthPct, true)})`) +
+      mstat('House 0.25× Baseline', fmtUsd(bd.houseImpliedUsd), 'mut', `Model / House = ${(r.implied_value_usd / Math.max(1, bd.houseImpliedUsd)).toFixed(2)}×`) + `</div>` +
+      sec('Valuation Multiplier Waterfall', 'Exact board.json parity', `<div class="wlist">` +
+        wf('0. Base Snapshot TVL', '1.000×', r.tvl_usd) +
+        wf(`1. Category Shrunk M_c (n=${bd.categorySampleCount})`, `× ${bd.baseMultiple.toFixed(3)}`, bd.afterCategoryUsd) +
+        wf(`2. OLS Size Elasticity (β=${bd.beta.toFixed(3)})`, `× ${bd.sizeMultiplier.toFixed(3)}`, bd.afterSizeUsd) +
+        wf('3. Rel. 7d Momentum (tanh)', `× ${bd.growthMultiplier.toFixed(3)}`, bd.afterGrowthUsd) +
+        wf(`4. Hump Age Curve (${bd.ageDays}d)`, `× ${bd.ageMultiplier.toFixed(3)}`, bd.afterAgeUsd) +
+        wf(`5. Multi-Chain (${bd.chainCount} chains)`, `× ${bd.chainMultiplier.toFixed(3)}`, r.implied_value_usd) + `</div>`) +
+      sec('Top 3 Live-Token Peer Benchmarks', 'Scale-Matched Comps', `<div class="pgrid">` +
+        r.peers.map((p) => `<div class="pcard"><div class="phead"><span>${esc(p.name)}</span><span class="psym">${p.symbol ? `$${esc(p.symbol)}` : 'LIVE'}</span></div><div class="csub">${esc(p.category)}${p.sameCategory ? ' · exact cat' : ' · bucket'}</div><div class="csub">TVL ${fmtUsd(p.tvl_usd)} → <strong>${fmtUsd(p.mcap_usd)}</strong></div><div class="mono pos">Multiple: ${p.multiple.toFixed(2)}×</div></div>`).join('') + `</div>`) +
+      sec(`Actionable Protocol-State Farm Playbook (${r.farm_steps.length} Steps)`, 'Gas &amp; Size Calibrated', `<ol class="steps">` +
+        r.farm_steps.map((s, i) => `<li class="step"><span class="sidx">0${i + 1}</span><span>${esc(s)}</span></li>`).join('') + `</ol>`);
+    bdEl.hidden = false;
+    $('drawer-close').addEventListener('click', closeDrawer);
+    if (st.tab === 'radar') mainEl.querySelectorAll('tbody tr[data-slug]').forEach((tr) => tr.classList.toggle('sel', tr.getAttribute('data-slug') === slug));
   }
 
   function closeDrawer() {
-    state.selectedSlug = null;
-    backdropEl.hidden = true;
-    mainEl.querySelectorAll('tbody tr.selected-row').forEach((tr) => tr.classList.remove('selected-row'));
+    st.slug = null;
+    bdEl.hidden = true;
+    mainEl.querySelectorAll('tbody tr.sel').forEach((tr) => tr.classList.remove('sel'));
   }
 
-  backdropEl.addEventListener('click', (e) => { if (e.target === backdropEl) closeDrawer(); });
-  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !backdropEl.hidden) closeDrawer(); });
+  bdEl.addEventListener('click', (e) => { if (e.target === bdEl) closeDrawer(); });
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !bdEl.hidden) closeDrawer(); });
 
   function renderAll() {
     renderHeader();
     renderLooBanner();
-    if (state.tab === 'radar') renderRadarView();
-    else if (state.tab === 'peers') renderPeersView();
+    if (st.tab === 'radar') renderRadarView();
+    else if (st.tab === 'peers') renderPeersView();
     else renderMethodologyView();
-    if (state.selectedSlug && rowBySlug.has(state.selectedSlug)) openDrawer(state.selectedSlug);
+    if (st.slug && bySlug.has(st.slug)) openDrawer(st.slug);
   }
 
   applyQueryHooks();

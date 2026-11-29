@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import {
   boardIssue,
@@ -11,7 +12,7 @@ import {
   runLOOValidation,
 } from '../lib/model.ts';
 
-const SNAPSHOT_PATH = '/home/hatch/workspace/makefun/token-radar-01-kit/input/snapshot.json';
+const SNAPSHOT_PATH = fileURLToPath(new URL('../../token-radar-01-kit/input/snapshot.json', import.meta.url));
 const rawSnapshotText = readFileSync(SNAPSHOT_PATH, 'utf8');
 const snapshot = parseSnapshot(rawSnapshotText);
 
@@ -123,7 +124,7 @@ test('dashboard source stays well under 64KB and computes identical board and LO
     assert.equal(rt.board[i].slug, board[i]!.slug);
     assert.equal(rt.board[i].rank, board[i]!.rank);
     assert.equal(rt.board[i].implied_value_usd, board[i]!.implied_value_usd);
-    assert.deepEqual(rt.board[i].farm_steps, board[i]!.farm_steps);
+    assert.deepEqual(Array.from(rt.board[i].farm_steps), board[i]!.farm_steps);
   }
   assert.ok(Math.abs(rt.loo.mdaleOurs - loo.mdaleOurs) < 1e-12);
   assert.ok(Math.abs(rt.loo.mdaleHouse - loo.mdaleHouse) < 1e-12);
